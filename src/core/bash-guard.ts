@@ -408,8 +408,22 @@ function classifyParsedBashCommand(command: string, parsed: Tokenized): GuardDec
       if (assignments === 0) return fail(binary, 'Ambiguous env prefix.');
       continue;
     }
-    if (wrapper === 'nice') { index += 1; continue; }
-    if (wrapper === 'command' || wrapper === 'nohup' || wrapper === 'time') { index += 1; continue; }
+    if (wrapper === 'nice') {
+      index += 1;
+      if (['-n', '--adjustment'].includes(words[index])) index += 2;
+      else if (/^--adjustment=/.test(words[index] ?? '')) index += 1;
+      else if (/^-\d+$/.test(words[index] ?? '')) index += 1;
+      continue;
+    }
+    if (wrapper === 'time') {
+      index += 1;
+      while (['-p', '--portability', '-v'].includes(words[index]) || ['-f', '--format', '-o', '--output'].includes(words[index])) {
+        index += ['-f', '--format', '-o', '--output'].includes(words[index]) ? 2 : 1;
+      }
+      continue;
+    }
+    if (wrapper === 'command') { index += 1; if (words[index] === '-p') index += 1; continue; }
+    if (wrapper === 'nohup') { index += 1; continue; }
     return fail(binary, `Unknown prefix before ${binary}.`);
   }
   if (index !== executableIndex) return fail(binary, `Ambiguous prefix before ${binary}.`);

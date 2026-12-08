@@ -202,4 +202,9 @@ describe('Bash ADB guard classifier', () => {
     expect(await classifyScriptInvocation(ctx, './scripts/missing.sh')).toEqual({ kind: 'unrelated' });
     expect(await classifyScriptInvocation(ctx, './scripts/huge.sh')).toEqual({ kind: 'unrelated' });
   });
+
+  test('allows safe nice and time wrapper flags before read-only adb commands', () => {
+    expect(classifyBashCommand('nice -n 10 adb -s ser1 devices')).toMatchObject({ kind: 'allow', binary: 'adb' });
+    expect(classifyBashCommand('time -p adb -s ser1 devices')).toMatchObject({ kind: 'allow', binary: 'adb' });
+  });
 });

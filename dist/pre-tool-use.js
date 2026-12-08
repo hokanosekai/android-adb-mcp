@@ -541,9 +541,28 @@ function classifyParsedBashCommand(command, parsed) {
     }
     if (wrapper === "nice") {
       index += 1;
+      if (["-n", "--adjustment"].includes(words[index]))
+        index += 2;
+      else if (/^--adjustment=/.test(words[index] ?? ""))
+        index += 1;
+      else if (/^-\d+$/.test(words[index] ?? ""))
+        index += 1;
       continue;
     }
-    if (wrapper === "command" || wrapper === "nohup" || wrapper === "time") {
+    if (wrapper === "time") {
+      index += 1;
+      while (["-p", "--portability", "-v"].includes(words[index]) || ["-f", "--format", "-o", "--output"].includes(words[index])) {
+        index += ["-f", "--format", "-o", "--output"].includes(words[index]) ? 2 : 1;
+      }
+      continue;
+    }
+    if (wrapper === "command") {
+      index += 1;
+      if (words[index] === "-p")
+        index += 1;
+      continue;
+    }
+    if (wrapper === "nohup") {
       index += 1;
       continue;
     }
@@ -718,6 +737,7 @@ async function classifyScriptInvocation($, command) {
 }
 
 // src/hooks/pre-tool-use.ts
+var ALLOW = { decision: "allow" };
 var MUTATING_ADB_TOOL_PATTERN = /adb_(tap|tap_element|swipe|key|input_text|install_apk|deploy|launch_app|stop_app|clear_logcat|read_app_file|pull_app_file|set_screen|set_connectivity|demo_mode|screenrecord|scrcpy_record)(?:_start|_stop)?$/i;
 function asRecord(value) {
   if (value && typeof value === "object" && !Array.isArray(value)) {
@@ -761,11 +781,11 @@ function extractCwd(payload, args, deps) {
 }
 function evaluateMcpTool(rawToolName, toolArgs, serverName = "") {
   if (serverName && !/adb/i.test(serverName)) {
-    return {};
+    return ALLOW;
   }
   const match = rawToolName.match(MUTATING_ADB_TOOL_PATTERN);
   if (!match) {
-    return {};
+    return ALLOW;
   }
   const canonicalTool = match[0].toLowerCase();
   const serial = typeof toolArgs.serial === "string" && toolArgs.serial.trim() ? ` on ${toolArgs.serial.trim()}` : "";
@@ -789,19 +809,19 @@ function evaluateMcpTool(rawToolName, toolArgs, serverName = "") {
 }
 async function evaluatePreToolUse(payload, deps = {}) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    return {};
+    return ALLOW;
   }
   const record = payload;
   const toolName = extractToolName(record);
   if (!toolName) {
-    return {};
+    return ALLOW;
   }
   const args = extractToolArgs(record);
   const normalizedTool = toolName.toLowerCase();
   if (normalizedTool === "run_command" || normalizedTool === "bash") {
     const command = firstNonEmptyString(args.CommandLine, args.commandLine, args.command, args.cmd);
     if (!command.trim()) {
-      return {};
+      return ALLOW;
     }
     const bashDecision = classifyBashCommand(command);
     if (bashDecision.kind === "deny") {
@@ -822,13 +842,13 @@ async function evaluatePreToolUse(payload, deps = {}) {
     if (scriptDecision.kind === "confirm") {
       return { decision: "ask", reason: scriptDecision.reason };
     }
-    return {};
+    return ALLOW;
   }
   if (normalizedTool === "call_mcp_tool" || normalizedTool === "mcp_tool") {
     const serverName = firstNonEmptyString(args.ServerName, args.serverName, args.server_name).trim();
     const mcpToolName = firstNonEmptyString(args.ToolName, args.toolName, args.tool_name).trim();
     if (!mcpToolName) {
-      return {};
+      return ALLOW;
     }
     const mcpArgs = asRecord(args.Arguments ?? args.arguments);
     return evaluateMcpTool(mcpToolName, mcpArgs, serverName);
@@ -843,7 +863,7 @@ async function readStdinText() {
   return Buffer.concat(chunks).toString("utf8");
 }
 async function main() {
-  let decision = {};
+  let decision = ALLOW;
   try {
     const raw = await readStdinText();
     if (raw.trim().length > 0) {
@@ -851,14 +871,14 @@ async function main() {
       decision = await evaluatePreToolUse(parsed);
     }
   } catch {
-    decision = {};
+    decision = ALLOW;
   }
   process.stdout.write(`${JSON.stringify(decision)}
 `);
 }
 if (import.meta.main) {
   main().catch(() => {
-    process.stdout.write(`{}
+    process.stdout.write(`{"decision":"allow"}
 `);
   });
 }

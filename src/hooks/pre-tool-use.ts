@@ -2,8 +2,10 @@ import { readFile } from 'node:fs/promises';
 import { classifyBashCommand, classifyScriptInvocation } from '../core/bash-guard.ts';
 
 export type PreToolUseDecision =
-  | Record<string, never>
+  | { decision: 'allow'; reason?: string }
   | { decision: 'deny' | 'ask' | 'force_ask'; reason: string };
+
+const ALLOW: PreToolUseDecision = { decision: 'allow' };
 
 export type PreToolUseDeps = {
   readFile?: (path: string) => Promise<string>;
@@ -86,12 +88,12 @@ function evaluateMcpTool(
   serverName = '',
 ): PreToolUseDecision {
   if (serverName && !/adb/i.test(serverName)) {
-    return {};
+    return ALLOW;
   }
 
   const match = rawToolName.match(MUTATING_ADB_TOOL_PATTERN);
   if (!match) {
-    return {};
+    return ALLOW;
   }
 
   const canonicalTool = match[0].toLowerCase();
@@ -123,7 +125,7 @@ function evaluateMcpTool(
 }
 
 /**
- * Evaluates an Antigravity `PreToolUse` hook JSON payload and returns `{}` (allow/unrelated)
+ * Evaluates an Antigravity `PreToolUse` hook JSON payload and returns `{ decision: 'allow' }`
  * or `{ decision: 'deny' | 'ask' | 'force_ask', reason }`.
  */
 export async function evaluatePreToolUse(
@@ -131,12 +133,12 @@ export async function evaluatePreToolUse(
   deps: PreToolUseDeps = {},
 ): Promise<PreToolUseDecision> {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    return {};
+    return ALLOW;
   }
   const record = payload as Record<string, unknown>;
   const toolName = extractToolName(record);
   if (!toolName) {
-    return {};
+    return ALLOW;
   }
 
   const args = extractToolArgs(record);
@@ -150,7 +152,7 @@ export async function evaluatePreToolUse(
       args.cmd,
     );
     if (!command.trim()) {
-      return {};
+      return ALLOW;
     }
 
     const bashDecision = classifyBashCommand(command);
@@ -176,7 +178,7 @@ export async function evaluatePreToolUse(
     if (scriptDecision.kind === 'confirm') {
       return { decision: 'ask', reason: scriptDecision.reason };
     }
-    return {};
+    return ALLOW;
   }
 
   if (normalizedTool === 'call_mcp_tool' || normalizedTool === 'mcp_tool') {
@@ -191,7 +193,7 @@ export async function evaluatePreToolUse(
       args.tool_name,
     ).trim();
     if (!mcpToolName) {
-      return {};
+      return ALLOW;
     }
     const mcpArgs = asRecord(args.Arguments ?? args.arguments);
     return evaluateMcpTool(mcpToolName, mcpArgs, serverName);
@@ -209,7 +211,7 @@ async function readStdinText(): Promise<string> {
 }
 
 async function main(): Promise<void> {
-  let decision: PreToolUseDecision = {};
+  let decision: PreToolUseDecision = ALLOW;
   try {
     const raw = await readStdinText();
     if (raw.trim().length > 0) {
@@ -217,13 +219,13 @@ async function main(): Promise<void> {
       decision = await evaluatePreToolUse(parsed);
     }
   } catch {
-    decision = {};
+    decision = ALLOW;
   }
   process.stdout.write(`${JSON.stringify(decision)}\n`);
 }
 
 if (import.meta.main) {
   void main().catch(() => {
-    process.stdout.write('{}\n');
+    process.stdout.write('{"decision":"allow"}\n');
   });
 }

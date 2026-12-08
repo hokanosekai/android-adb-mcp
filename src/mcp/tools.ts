@@ -1356,12 +1356,18 @@ export function createAdbToolRegistry(deps: AdbToolRegistryDeps) {
       }
 
       if (action === 'record_start') {
-        const pkg = await resolvePackage(input, workspace);
+        let pkg = '';
+        try {
+          pkg = await resolvePackage(input, workspace);
+        } catch {
+          const focusProbe = await wideRun([...FOCUS_ARGV], serial);
+          pkg = (focusProbe.ok ? focusedPackage(focusProbe.stdout) : null) || 'com.android.systemui';
+        }
         await wsServer?.pauseForRecording(serial);
         try {
           const res = await runScrcpy(
             'adb_scrcpy_record_start',
-            input,
+            { ...input, allowSystemUi: true },
             serial,
             pkg,
             makeScrcpyDeps(autoApproveAsk),

@@ -468,6 +468,7 @@ function bootstrap(): void {
   const handleOpenPanelPayload = (raw: Record<string, unknown> | undefined) => {
     if (!raw) return;
     let targetChanged = false;
+    let workspaceChanged = false;
     const nextState = { ...panelState };
     if (typeof raw.serial === 'string' && raw.serial.trim() && raw.serial !== panelState.serial) {
       nextState.serial = raw.serial.trim();
@@ -478,10 +479,18 @@ function bootstrap(): void {
       targetChanged = true;
     }
     if (typeof raw.workspace === 'string' && raw.workspace.trim()) {
-      nextState.workspace = raw.workspace.trim();
+      const trimmedWorkspace = raw.workspace.trim();
+      if (trimmedWorkspace !== panelState.workspace) {
+        nextState.workspace = trimmedWorkspace;
+        targetChanged = true;
+        workspaceChanged = true;
+      }
     }
     if (targetChanged) {
       applyPanelState(nextState);
+    }
+    if (workspaceChanged) {
+      void refreshState();
     }
     if (isPanelTab(raw.tab)) {
       switchTab(raw.tab);

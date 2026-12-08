@@ -835,4 +835,63 @@ describe('MCP server tools & resources', () => {
     const stillAlive = await client.callTool({ name: 'adb_list_devices', arguments: {} });
     expect(stillAlive.isError).toBeUndefined();
   });
+
+  test('app_device_action record_start succeeds in global no-workspace mode without a selected package or matching foreground app', async () => {
+    let alive = true;
+    const processRun: ProcessRun = async (argv) => {
+      if (argv.includes('devices')) {
+        return { stdout: 'List of devices attached\nser1\tdevice\n', stderr: '', exitCode: 0, code: 0 };
+      }
+      if (argv.includes('dumpsys') && argv.includes('window')) {
+        // Launcher/System UI in foreground rather than an app package
+        return {
+          stdout: 'mFocusedApp=ActivityRecord{abc u0 com.android.launcher3/.Launcher}',
+          stderr: '',
+          exitCode: 0,
+          code: 0,
+        };
+      }
+      if (argv[0] === 'scrcpy' && argv[1] === '--version') {
+        return { stdout: 'scrcpy 3.1\n', stderr: '', exitCode: 0, code: 0 };
+      }
+      if (argv[0] === 'sh' && argv[2]?.includes('nohup')) {
+        alive = true;
+        return {
+          stdout: '/tmp/android-adb-scrcpy-global\n/tmp/android-adb-scrcpy-global/scrcpy.mp4\n88888\n',
+          stderr: '',
+          exitCode: 0,
+          code: 0,
+        };
+      }
+      if (argv[0] === 'sh' && argv[2]?.includes('kill -s')) {
+        alive = false;
+        return { stdout: '', stderr: '', exitCode: 0, code: 0 };
+      }
+      if (argv[0] === 'sh' && argv[2]?.includes('ps -p')) {
+        return { stdout: '', stderr: '', exitCode: alive ? 0 : 1, code: alive ? 0 : 1 };
+      }
+      if (argv[0] === 'sh' && argv[2]?.includes('ffprobe')) {
+        return { stdout: 'ok 4096 1.5\n', stderr: '', exitCode: 0, code: 0 };
+      }
+      return { stdout: '', stderr: '', exitCode: 0, code: 0 };
+    };
+
+    const { client } = await createLinkedHarness({ processRun });
+
+    const startRes = parseJsonText(
+      (await client.callTool({
+        name: 'app_device_action',
+        arguments: { action: 'record_start', serial: 'ser1' },
+      })) as never,
+    );
+    expect(startRes.ok).toBe(true);
+
+    const stopRes = parseJsonText(
+      (await client.callTool({
+        name: 'app_device_action',
+        arguments: { action: 'record_stop', serial: 'ser1' },
+      })) as never,
+    );
+    expect(stopRes.ok).toBe(true);
+  });
 });

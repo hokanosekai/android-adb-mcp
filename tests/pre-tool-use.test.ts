@@ -44,7 +44,7 @@ describe('PreToolUse hook evaluation', () => {
         args: { CommandLine: 'adb -s ser1 devices' },
       },
     });
-    expect(allowRes).toEqual({});
+    expect(allowRes).toEqual({ decision: 'allow' });
   });
 
   test('scans .sh scripts invoked by run_command and denies or asks appropriately', async () => {
@@ -140,7 +140,7 @@ describe('PreToolUse hook evaluation', () => {
         },
       },
     });
-    expect(otherServerRes).toEqual({});
+    expect(otherServerRes).toEqual({ decision: 'allow' });
 
     const mcpToolClearRes = await evaluatePreToolUse({
       toolCall: {
@@ -188,7 +188,7 @@ describe('PreToolUse hook evaluation', () => {
         },
       },
     });
-    expect(mcpToolReadOnlyRes).toEqual({});
+    expect(mcpToolReadOnlyRes).toEqual({ decision: 'allow' });
   });
 
   test('allows read-only adb_* tools and app-only tools without confirmation', async () => {
@@ -218,12 +218,12 @@ describe('PreToolUse hook evaluation', () => {
           args: { ServerName: 'android-adb', ToolName: tool, Arguments: {} },
         },
       });
-      expect(viaWrapper).toEqual({});
+      expect(viaWrapper).toEqual({ decision: 'allow' });
 
       const direct = await evaluatePreToolUse({
         toolCall: { name: `mcp__android-adb__${tool}`, args: {} },
       });
-      expect(direct).toEqual({});
+      expect(direct).toEqual({ decision: 'allow' });
     }
   });
 
@@ -262,6 +262,6 @@ describe('PreToolUse hook evaluation', () => {
 
     const malformed = await runCli('{not-valid-json');
     expect(malformed.exitCode).toBe(0);
-    expect(JSON.parse(malformed.stdout)).toEqual({});
+    expect(JSON.parse(malformed.stdout)).toEqual({ decision: 'allow' });
   });
 });
