@@ -731,6 +731,17 @@ describe('MCP server tools & resources', () => {
     await Bun.sleep(20);
     expect(received.some((m) => m.type === 'screen_paused' && m.reason === 'recording')).toBe(true);
 
+    // Duplicate adb_scrcpy_record_start fails AND must NOT resume WS stream while the first recording is still active
+    const dupStartRes = parseJsonText(
+      (await client.callTool({
+        name: 'adb_scrcpy_record_start',
+        arguments: { serial: 'ser1', package: 'com.example.app' },
+      })) as never,
+    );
+    expect(dupStartRes.ok).toBe(false);
+    await Bun.sleep(20);
+    expect(streamStarts).toBe(1);
+
     const stopRes = parseJsonText(
       (await client.callTool({
         name: 'adb_scrcpy_record_stop',

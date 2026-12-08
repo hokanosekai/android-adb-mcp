@@ -11,7 +11,7 @@ export type PreToolUseDeps = {
 };
 
 const MUTATING_ADB_TOOL_PATTERN =
-  /adb_(tap|tap_element|swipe|key|input_text|install_apk|deploy|stop_app|clear_logcat|read_app_file|pull_app_file|set_screen|set_connectivity|demo_mode|screenrecord|scrcpy_record)(?:_start|_stop)?$/i;
+  /adb_(tap|tap_element|swipe|key|input_text|install_apk|deploy|launch_app|stop_app|clear_logcat|read_app_file|pull_app_file|set_screen|set_connectivity|demo_mode|screenrecord|scrcpy_record)(?:_start|_stop)?$/i;
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === 'object' && !Array.isArray(value)) {
@@ -62,9 +62,15 @@ function extractToolArgs(payload: Record<string, unknown>): Record<string, unkno
   return asRecord(candidate);
 }
 
-function extractCwd(payload: Record<string, unknown>, deps?: PreToolUseDeps): string {
+function extractCwd(
+  payload: Record<string, unknown>,
+  args: Record<string, unknown>,
+  deps?: PreToolUseDeps,
+): string {
   const toolCall = asRecord(payload.toolCall);
   const found = firstNonEmptyString(
+    args.Cwd,
+    args.cwd,
     payload.cwd,
     payload.workspace,
     payload.workspaceRoot,
@@ -156,7 +162,7 @@ export async function evaluatePreToolUse(
     }
 
     const readFn = deps.readFile ?? ((filePath: string) => readFile(filePath, 'utf8'));
-    const cwd = extractCwd(record, deps);
+    const cwd = extractCwd(record, args, deps);
     const scriptDecision = await classifyScriptInvocation(
       {
         fs: { read: readFn },

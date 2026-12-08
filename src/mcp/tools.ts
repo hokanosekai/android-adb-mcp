@@ -719,6 +719,19 @@ export function createAdbToolRegistry(deps: AdbToolRegistryDeps) {
     };
   }
 
+  async function hasAnyActiveRecording(serial: string): Promise<boolean> {
+    return (
+      hasAnyRecording(await recordingStore.get(), serial) ||
+      hasAnyRecording(await scrcpyStore.get(), serial)
+    );
+  }
+
+  async function resumeIfNoActiveRecording(serial: string): Promise<void> {
+    if (!(await hasAnyActiveRecording(serial))) {
+      await wsServer?.resumeAfterRecording(serial);
+    }
+  }
+
   function makeControlDeps(workspace: string | null, askFn: ElicitFn) {
     return {
       run: runDiag,
@@ -845,9 +858,7 @@ export function createAdbToolRegistry(deps: AdbToolRegistryDeps) {
       try {
         return await runScreenrecord(name, input, serial, '', makeScreenrecordDeps(ask));
       } finally {
-        if (!hasAnyRecording(await recordingStore.get(), serial)) {
-          await wsServer?.resumeAfterRecording(serial);
-        }
+        await resumeIfNoActiveRecording(serial);
       }
     }
 
@@ -858,9 +869,7 @@ export function createAdbToolRegistry(deps: AdbToolRegistryDeps) {
       try {
         return await runScrcpy(name, input, serial, '', makeScrcpyDeps(ask));
       } finally {
-        if (!hasAnyRecording(await scrcpyStore.get(), serial)) {
-          await wsServer?.resumeAfterRecording(serial);
-        }
+        await resumeIfNoActiveRecording(serial);
       }
     }
 
@@ -960,17 +969,17 @@ export function createAdbToolRegistry(deps: AdbToolRegistryDeps) {
         try {
           return await runScreenrecord(name, input, serial, packageName, makeScreenrecordDeps(ask));
         } finally {
-          await wsServer?.resumeAfterRecording(serial);
+          await resumeIfNoActiveRecording(serial);
         }
       }
       try {
         const res = await runScreenrecord(name, input, serial, packageName, makeScreenrecordDeps(ask));
         if (!res.ok) {
-          await wsServer?.resumeAfterRecording(serial);
+          await resumeIfNoActiveRecording(serial);
         }
         return res;
       } catch (err) {
-        await wsServer?.resumeAfterRecording(serial);
+        await resumeIfNoActiveRecording(serial);
         throw err;
       }
     }
@@ -981,17 +990,17 @@ export function createAdbToolRegistry(deps: AdbToolRegistryDeps) {
         try {
           return await runScrcpy(name, input, serial, packageName, makeScrcpyDeps(ask));
         } finally {
-          await wsServer?.resumeAfterRecording(serial);
+          await resumeIfNoActiveRecording(serial);
         }
       }
       try {
         const res = await runScrcpy(name, input, serial, packageName, makeScrcpyDeps(ask));
         if (!res.ok) {
-          await wsServer?.resumeAfterRecording(serial);
+          await resumeIfNoActiveRecording(serial);
         }
         return res;
       } catch (err) {
-        await wsServer?.resumeAfterRecording(serial);
+        await resumeIfNoActiveRecording(serial);
         throw err;
       }
     }
@@ -1358,11 +1367,11 @@ export function createAdbToolRegistry(deps: AdbToolRegistryDeps) {
             makeScrcpyDeps(autoApproveAsk),
           );
           if (!res.ok) {
-            await wsServer?.resumeAfterRecording(serial);
+            await resumeIfNoActiveRecording(serial);
           }
           return res;
         } catch (err) {
-          await wsServer?.resumeAfterRecording(serial);
+          await resumeIfNoActiveRecording(serial);
           throw err;
         }
       }
@@ -1395,7 +1404,7 @@ export function createAdbToolRegistry(deps: AdbToolRegistryDeps) {
             message: 'No active recording found on this device.',
           };
         } finally {
-          await wsServer?.resumeAfterRecording(serial);
+          await resumeIfNoActiveRecording(serial);
         }
       }
 

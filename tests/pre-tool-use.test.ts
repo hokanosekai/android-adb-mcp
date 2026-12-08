@@ -69,6 +69,12 @@ describe('PreToolUse hook evaluation', () => {
       toolCall: { name: 'run_command', args: { CommandLine: `sh ${stopScript}` } },
     });
     expect(askScriptRes.decision).toBe('ask');
+
+    const argsCwdRes = await evaluatePreToolUse({
+      toolCall: { name: 'run_command', args: { CommandLine: './nuke.sh ser1', Cwd: dir } },
+    });
+    expect(argsCwdRes.decision).toBe('deny');
+    expect(argsCwdRes.reason).toContain('nuke.sh');
   });
 
   test('gates call_mcp_tool and direct/prefixed mutating adb_* tools with force_ask and ask', async () => {
@@ -103,6 +109,26 @@ describe('PreToolUse hook evaluation', () => {
       },
     });
     expect(prefixedRes.decision).toBe('ask');
+
+    const launchRes = await evaluatePreToolUse({
+      toolCall: {
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'android-adb',
+          ToolName: 'adb_launch_app',
+          Arguments: { serial: 'ser1', package: 'com.example.app' },
+        },
+      },
+    });
+    expect(launchRes.decision).toBe('ask');
+
+    const directLaunchRes = await evaluatePreToolUse({
+      toolCall: {
+        name: 'mcp__android-adb__adb_launch_app',
+        args: { serial: 'ser1' },
+      },
+    });
+    expect(directLaunchRes.decision).toBe('ask');
 
     const otherServerRes = await evaluatePreToolUse({
       toolCall: {
