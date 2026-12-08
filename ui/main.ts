@@ -259,7 +259,7 @@ function bootstrap(): void {
     panelState = next;
     updateHeaderSummary();
     devicesView.setState(next);
-    screenView.setTarget(next.serial, next.package, next.recordingActive);
+    screenView.setTarget(next.serial, next.package, next.recordingActive, next.displaySize ?? null);
     logcatView.setTarget(next.serial, next.package);
     reconcileStreams();
   };
@@ -286,6 +286,16 @@ function bootstrap(): void {
           : [],
         recordingActive: res.recordingActive === true,
         wsPort: typeof res.wsPort === 'number' ? res.wsPort : null,
+        displaySize:
+          res.displaySize &&
+          typeof res.displaySize === 'object' &&
+          typeof (res.displaySize as { width?: unknown }).width === 'number' &&
+          typeof (res.displaySize as { height?: unknown }).height === 'number'
+            ? {
+                width: (res.displaySize as { width: number }).width,
+                height: (res.displaySize as { height: number }).height,
+              }
+            : null,
       });
     } catch (err) {
       setFooter(err instanceof Error ? err.message : String(err), true);

@@ -82,10 +82,21 @@ export function canvasPointToDevicePoint(
   rect: RectLike,
   deviceWidth: number,
   deviceHeight: number,
-  options: { clamp?: boolean } = {},
+  options: { clamp?: boolean; renderedWidth?: number; renderedHeight?: number } = {},
 ): DevicePoint | null {
   if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return null;
-  const box = computeContainedBox(rect.width, rect.height, deviceWidth, deviceHeight);
+  if (!Number.isFinite(deviceWidth) || !Number.isFinite(deviceHeight) || deviceWidth <= 0 || deviceHeight <= 0) {
+    return null;
+  }
+  const contentW =
+    options.renderedWidth && Number.isFinite(options.renderedWidth) && options.renderedWidth > 0
+      ? options.renderedWidth
+      : deviceWidth;
+  const contentH =
+    options.renderedHeight && Number.isFinite(options.renderedHeight) && options.renderedHeight > 0
+      ? options.renderedHeight
+      : deviceHeight;
+  const box = computeContainedBox(rect.width, rect.height, contentW, contentH);
   if (!box) return null;
 
   const localX = clientX - rect.left - box.offsetX;

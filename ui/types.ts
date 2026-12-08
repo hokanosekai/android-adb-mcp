@@ -32,6 +32,7 @@ export type AppPanelState = {
   installedPackages: string[];
   recordingActive: boolean;
   wsPort: number | null;
+  displaySize?: { width: number; height: number } | null;
 };
 
 export type UiOverlayNode = {

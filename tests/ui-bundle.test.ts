@@ -65,6 +65,22 @@ describe('ui/helpers', () => {
     });
     expect(canvasPointToDevicePoint(Number.NaN, 100, rect, 2400, 1080)).toBeNull();
     expect(canvasPointToDevicePoint(100, 100, rect, 0, 1080)).toBeNull();
+
+    // Downscaled scrcpy video aspect (336x720) mapped into physical device coordinates (1080x2285)
+    const stageRect = { left: 0, top: 0, width: 600, height: 720 };
+    // Rendered box for 336x720 inside 600x720 is 336x720 centered at offsetX = 132
+    expect(
+      canvasPointToDevicePoint(132, 0, stageRect, 1080, 2285, {
+        renderedWidth: 336,
+        renderedHeight: 720,
+      }),
+    ).toEqual({ x: 0, y: 0 });
+    expect(
+      canvasPointToDevicePoint(300, 360, stageRect, 1080, 2285, {
+        renderedWidth: 336,
+        renderedHeight: 720,
+      }),
+    ).toEqual({ x: 540, y: 1142 });
   });
 
   test('appendLogLines enforces bounded ring buffer capacity', () => {

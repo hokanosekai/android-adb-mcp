@@ -66,6 +66,8 @@ export class ScreenView {
   private packageName: string | null = null;
   private deviceWidth = 0;
   private deviceHeight = 0;
+  private displayWidth = 0;
+  private displayHeight = 0;
   private treeWidth = 0;
   private treeHeight = 0;
   private renderedBoxWidth = 0;
@@ -155,11 +157,23 @@ export class ScreenView {
   /**
    * Updates active serial/package context and whether recording pause banner is shown.
    */
-  setTarget(serial: string | null, packageName: string | null, recordingActive = false): void {
+  setTarget(
+    serial: string | null,
+    packageName: string | null,
+    recordingActive = false,
+    displaySize: { width: number; height: number } | null = null,
+  ): void {
     const serialChanged = this.serial !== serial;
     this.serial = serial;
     this.packageName = packageName;
     this.setRecordingPaused(recordingActive);
+    if (displaySize && displaySize.width > 0 && displaySize.height > 0) {
+      this.displayWidth = displaySize.width;
+      this.displayHeight = displaySize.height;
+    } else if (serialChanged) {
+      this.displayWidth = 0;
+      this.displayHeight = 0;
+    }
 
     if (serialChanged) {
       this.decoder.reset();
@@ -383,6 +397,7 @@ export class ScreenView {
 
     this.overlaySvgEl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     this.overlaySvgEl.setAttribute('class', 'ui-overlay');
+    this.overlaySvgEl.setAttribute('preserveAspectRatio', 'none');
     this.overlaySvgEl.style.display = 'none';
 
     this.rippleLayerEl = document.createElement('div');
@@ -596,10 +611,30 @@ export class ScreenView {
     if (this.treeWidth > 0 && this.treeHeight > 0) {
       return { width: this.treeWidth, height: this.treeHeight };
     }
+    if (this.displayWidth > 0 && this.displayHeight > 0) {
+      const minDim = Math.min(this.displayWidth, this.displayHeight);
+      const maxDim = Math.max(this.displayWidth, this.displayHeight);
+      if (this.deviceWidth > 0 && this.deviceHeight > 0) {
+        const isLandscape = this.deviceWidth > this.deviceHeight;
+        return isLandscape ? { width: maxDim, height: minDim } : { width: minDim, height: maxDim };
+      }
+      return { width: this.displayWidth, height: this.displayHeight };
+    }
     if (this.deviceWidth > 0 && this.deviceHeight > 0) {
       return { width: this.deviceWidth, height: this.deviceHeight };
     }
     return { width: 0, height: 0 };
+  }
+
+  private mapPointerToCoord(clientX: number, clientY: number, clamp = false): DevicePoint | null {
+    const coord = this.getCoordSpace();
+    if (coord.width <= 0 || coord.height <= 0) return null;
+    const rect = this.canvasEl.getBoundingClientRect();
+    return canvasPointToDevicePoint(clientX, clientY, rect, coord.width, coord.height, {
+      clamp,
+      renderedWidth: this.deviceWidth > 0 ? this.deviceWidth : coord.width,
+      renderedHeight: this.deviceHeight > 0 ? this.deviceHeight : coord.height,
+    });
   }
 
   private syncOverlayGeometry(): void {
@@ -632,11 +667,7 @@ export class ScreenView {
       this.tooltipEl.hidden = true;
       return;
     }
-    const coord = this.getCoordSpace();
-    if (coord.width <= 0 || coord.height <= 0) return;
-
-    const rect = this.canvasEl.getBoundingClientRect();
-    const pt = canvasPointToDevicePoint(e.clientX, e.clientY, rect, coord.width, coord.height);
+    const pt = this.mapPointerToCoord(e.clientX, e.clientY, false);
     if (!pt) {
       if (this.hoveredNode !== null) {
         this.hoveredNode = null;
@@ -672,15 +703,7 @@ export class ScreenView {
 
   private onPointerDown(e: PointerEvent): void {
     if (e.button !== 0 || !this.serial) return;
-    const coord = this.getCoordSpace();
-    if (coord.width <= 0 || coord.height <= 0) return;
-
-    const rect = this.canvasEl.getBoundingClientRect();
-    const targetW = this.commentMode ? coord.width : this.deviceWidth;
-    const targetH = this.commentMode ? coord.height : this.deviceHeight;
-    if (targetW <= 0 || targetH <= 0) return;
-
-    const point = canvasPointToDevicePoint(e.clientX, e.clientY, rect, targetW, targetH);
+    const point = this.mapPointerToCoord(e.clientX, e.clientY, false);
     if (!point) return;
 
     this.drag = {
@@ -705,20 +728,13 @@ export class ScreenView {
     if (!this.serial) return;
 
     if (this.commentMode) {
-      const coord = this.getCoordSpace();
-      if (coord.width <= 0 || coord.height <= 0) return;
-      const rect = this.canvasEl.getBoundingClientRect();
-      const pt = canvasPointToDevicePoint(e.clientX, e.clientY, rect, coord.width, coord.height, {
-        clamp: true,
-      });
+      const pt = this.mapPointerToCoord(e.clientX, e.clientY, true);
       if (!pt) return;
       const node = findBestNodeAtPoint(this.overlayNodes, pt.x, pt.y);
       this.openPopoverForNewComment(pt.x, pt.y, node, e.clientX, e.clientY);
       return;
     }
 
-    if (this.deviceWidth <= 0 || this.deviceHeight <= 0) return;
-    const rect = this.canvasEl.getBoundingClientRect();
     const dist = Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY);
 
     if (dist <= 12) {
@@ -727,14 +743,7 @@ export class ScreenView {
       return;
     }
 
-    const endPoint = canvasPointToDevicePoint(
-      e.clientX,
-      e.clientY,
-      rect,
-      this.deviceWidth,
-      this.deviceHeight,
-      { clamp: true },
-    );
+    const endPoint = this.mapPointerToCoord(e.clientX, e.clientY, true);
     if (!endPoint) return;
 
     this.spawnRipple(e.clientX, e.clientY);

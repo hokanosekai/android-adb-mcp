@@ -1168,11 +1168,33 @@ export function createAdbToolRegistry(deps: AdbToolRegistryDeps) {
         hasAnyRecording(await recordingStore.get(), activeSerial ?? undefined) ||
         hasAnyRecording(await scrcpyStore.get(), activeSerial ?? undefined);
 
+      let displaySize: { width: number; height: number } | null = null;
+      if (activeSerial) {
+        try {
+          const wmRes = await runDiag(['shell', 'wm', 'size'], activeSerial);
+          if (wmRes.ok) {
+            const overrideMatch = /Override size:\s*(\d+)x(\d+)/i.exec(wmRes.stdout);
+            const physicalMatch = /Physical size:\s*(\d+)x(\d+)/i.exec(wmRes.stdout);
+            const chosen = overrideMatch ?? physicalMatch;
+            if (chosen) {
+              const w = Number.parseInt(chosen[1], 10);
+              const h = Number.parseInt(chosen[2], 10);
+              if (w > 0 && h > 0) {
+                displaySize = { width: w, height: h };
+              }
+            }
+          }
+        } catch {
+          displaySize = null;
+        }
+      }
+
       return {
         ok: true,
         devices,
         serial: activeSerial,
         package: activePackage,
+        displaySize,
         workspace,
         workspaceMode: workspace ? 'workspace' : 'global',
         variants,
