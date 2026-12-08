@@ -13411,26 +13411,78 @@ function parseUiNodes(xml, packageName) {
   }
   return nodes;
 }
+function truncateHierarchyLabel(value, maxLen = 32) {
+  const singleLine = value.replace(/\s+/g, " ").trim();
+  if (singleLine.length <= maxLen)
+    return singleLine;
+  return `${singleLine.slice(0, maxLen - 1)}\u2026`;
+}
+function formatHierarchySegment(attrs) {
+  const cls = shortClass(attrs.class ?? "") || "Node";
+  const id = shortResourceId(attrs["resource-id"] ?? "");
+  const text = attrs.text ?? "";
+  const desc = attrs["content-desc"] ?? "";
+  const clickable = attrs.clickable === "true";
+  let label = cls;
+  if (id)
+    label += `#${id}`;
+  if (text) {
+    label += `[text=${JSON.stringify(truncateHierarchyLabel(text))}]`;
+  } else if (desc) {
+    label += `[desc=${JSON.stringify(truncateHierarchyLabel(desc))}]`;
+  } else if (clickable) {
+    label += "[clickable]";
+  }
+  const isPlainView = cls === "View" && !id && !text && !desc && !clickable;
+  return { label, isPlainView };
+}
+function buildHierarchyPath(segments) {
+  if (segments.length === 0)
+    return "";
+  let kept = segments;
+  if (kept.length > 8) {
+    const leaf = kept[kept.length - 1];
+    const filteredAncestors = kept.slice(0, -1).filter((seg) => !seg.isPlainView);
+    kept = [...filteredAncestors, leaf];
+  }
+  let labels = kept.map((seg) => seg.label);
+  if (labels.length > 8) {
+    labels = [...labels.slice(0, 2), "\u2026", ...labels.slice(-5)];
+  }
+  const joined = redact(labels.join(" > "));
+  if (joined.length <= 280)
+    return joined;
+  return `${joined.slice(0, 279)}\u2026`;
+}
+function parseUiScreenDimensions(xml) {
+  const match = xml.match(/<node\b[^>]*bounds=(["'])(.*?)\1/);
+  const bounds = parseBounds(match?.[2]);
+  if (!bounds || bounds.x2 <= 0 || bounds.y2 <= 0)
+    return null;
+  return { width: bounds.x2, height: bounds.y2 };
+}
 function parseUiHierarchy(xml, packageName) {
   const nodes = [];
-  const scope = [];
+  const stack = [];
   let seenTags = 0;
   for (const match of xml.matchAll(/<\/?([A-Za-z_][\w:.-]*)([^<>]*?)\s*\/?>/g)) {
     if (++seenTags > 20000)
       break;
     const whole = match[0];
     if (whole.startsWith("</")) {
-      scope.pop();
+      stack.pop();
       continue;
     }
     const attrs = {};
     for (const attr of match[2].matchAll(/([\w:.-]+)\s*=\s*(["'])(.*?)\2/g))
       attrs[attr[1]] = redact(decodeXml(attr[3]));
-    const parentInScope = scope.at(-1) ?? true;
+    const parentInScope = stack.at(-1)?.inScope ?? true;
     const inScope = parentInScope && (!packageName || !attrs.package || attrs.package === packageName);
-    if (inScope && match[1] === "node") {
+    const segment = inScope && match[1] === "node" ? formatHierarchySegment(attrs) : null;
+    if (segment) {
       const bounds = parseBounds(attrs.bounds);
       if (bounds) {
+        const ancestorSegments = stack.map((entry) => entry.segment).filter((entry) => entry !== null);
         nodes.push({
           left: bounds.x1,
           top: bounds.y1,
@@ -13442,12 +13494,13 @@ function parseUiHierarchy(xml, packageName) {
           className: shortClass(attrs.class ?? ""),
           clickable: attrs.clickable === "true",
           enabled: attrs.enabled !== "false",
-          focused: attrs.focused === "true"
+          focused: attrs.focused === "true",
+          hierarchyPath: buildHierarchyPath([...ancestorSegments, segment])
         });
       }
     }
     if (!whole.endsWith("/>"))
-      scope.push(inScope);
+      stack.push({ inScope, segment });
   }
   return nodes;
 }
@@ -13994,8 +14047,9 @@ function createResourceRegistry(options) {
 }
 
 // src/mcp/tools.ts
-import { rm } from "fs/promises";
-import { dirname as dirname2 } from "path";
+import { chmod, mkdtemp, rm, writeFile as writeFile2 } from "fs/promises";
+import { tmpdir } from "os";
+import { dirname as dirname2, join as join5 } from "path";
 
 // src/core/app-files.ts
 var targetProps2 = {
@@ -16580,7 +16634,8 @@ var TOOL_ANNOTATIONS = {
   app_get_ui_tree: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   app_device_action: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   app_screen_frame: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  app_logcat_poll: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+  app_logcat_poll: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  app_save_annotated_screenshot: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
 };
 var openPanelSchema = {
   name: "adb_open_panel",
@@ -16735,6 +16790,21 @@ var appToolSchemas = [
       additionalProperties: false
     },
     annotations: TOOL_ANNOTATIONS.app_logcat_poll,
+    _meta: appOnlyMeta
+  },
+  {
+    name: "app_save_annotated_screenshot",
+    description: "Save a client-annotated PNG screenshot to a private temporary directory and return its local path.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pngBase64: { type: "string", description: "Base64-encoded PNG image (or data URL)." },
+        serial: { type: "string", description: "Optional target ADB serial." }
+      },
+      required: ["pngBase64"],
+      additionalProperties: false
+    },
+    annotations: TOOL_ANNOTATIONS.app_save_annotated_screenshot,
     _meta: appOnlyMeta
   }
 ];
@@ -17453,6 +17523,7 @@ function createAdbToolRegistry(deps) {
         };
       }
       const nodes = parseUiHierarchy(capture.xml, packageName);
+      const dims = parseUiScreenDimensions(capture.xml);
       const filter = typeof input.filter === "string" ? input.filter : "";
       const projection = projectUiXmlBounded(capture.xml, filter ? config.outputMaxChars * 4 : config.outputMaxChars, packageName);
       let summary = projection.tree;
@@ -17480,6 +17551,7 @@ function createAdbToolRegistry(deps) {
         ok: true,
         serial,
         package: packageName,
+        ...dims ? { width: dims.width, height: dims.height } : {},
         nodes,
         summary,
         partial
@@ -17721,6 +17793,69 @@ function createAdbToolRegistry(deps) {
         partial: raw.isStdoutTruncated
       };
     }
+    if (name === "app_save_annotated_screenshot") {
+      if (typeof input.serial === "string" && input.serial.trim()) {
+        validateSerialFormat(input.serial);
+      }
+      const rawBase64 = typeof input.pngBase64 === "string" ? input.pngBase64.trim() : "";
+      if (!rawBase64) {
+        return {
+          ok: false,
+          tool: "app_save_annotated_screenshot",
+          message: "pngBase64 is required."
+        };
+      }
+      const stripped = rawBase64.replace(/^data:image\/png;base64,/i, "").replace(/\s+/g, "");
+      const MAX_ANNOTATED_BYTES = 8 * 1024 * 1024;
+      const maxBase64Chars = Math.ceil(MAX_ANNOTATED_BYTES * 4 / 3) + 4;
+      if (stripped.length === 0 || stripped.length > maxBase64Chars) {
+        return {
+          ok: false,
+          tool: "app_save_annotated_screenshot",
+          message: "Annotated PNG exceeds 8 MiB limit or is empty."
+        };
+      }
+      if (stripped.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(stripped)) {
+        return {
+          ok: false,
+          tool: "app_save_annotated_screenshot",
+          message: "Invalid base64 PNG payload."
+        };
+      }
+      const bytes = Buffer.from(stripped, "base64");
+      if (bytes.byteLength < 8 || bytes.byteLength > MAX_ANNOTATED_BYTES) {
+        return {
+          ok: false,
+          tool: "app_save_annotated_screenshot",
+          message: "Annotated PNG decoded size must be between 8 bytes and 8 MiB."
+        };
+      }
+      const PNG_MAGIC = [137, 80, 78, 71, 13, 10, 26, 10];
+      for (let i = 0;i < PNG_MAGIC.length; i += 1) {
+        if (bytes[i] !== PNG_MAGIC[i]) {
+          return {
+            ok: false,
+            tool: "app_save_annotated_screenshot",
+            message: "Invalid PNG magic header."
+          };
+        }
+      }
+      const dir = await mkdtemp(join5(tmpdir(), "android-adb-annotated-"));
+      try {
+        await chmod(dir, 448);
+        const filePath = join5(dir, "annotated.png");
+        await writeFile2(filePath, bytes, { mode: 384 });
+        trackedCaptureDirs.add(dir);
+        return {
+          ok: true,
+          path: filePath,
+          bytes: bytes.byteLength
+        };
+      } catch (err) {
+        await rm(dir, { recursive: true, force: true }).catch(() => {});
+        throw err;
+      }
+    }
     throw new Error(`Unknown app tool: ${name}`);
   }
   const coreSchemas = [
@@ -17789,7 +17924,7 @@ function createAdbToolRegistry(deps) {
 
 // src/runtime/config.ts
 import { homedir } from "os";
-import { join as join5 } from "path";
+import { join as join6 } from "path";
 function parseCliFlag(argv, flag) {
   for (let i = 0;i < argv.length; i += 1) {
     const arg = argv[i];
@@ -17822,9 +17957,9 @@ function parseBoolFlag(raw) {
 function defaultDataDir(env) {
   const xdgDataHome = env.XDG_DATA_HOME?.trim();
   if (xdgDataHome)
-    return join5(xdgDataHome, "android-adb-mcp");
+    return join6(xdgDataHome, "android-adb-mcp");
   const home = env.HOME?.trim() || homedir();
-  return join5(home, ".local", "share", "android-adb-mcp");
+  return join6(home, ".local", "share", "android-adb-mcp");
 }
 function loadConfig(argv = process.argv.slice(2), env = process.env) {
   const cliDataDir = parseCliFlag(argv, "--data-dir");

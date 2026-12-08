@@ -6,10 +6,10 @@ Hardened Android ADB MCP server, embedded localhost WebSocket streamer, interact
 
 ## Features
 
-- **35 agent-visible MCP tools** (+ 6 app-only UI tools) covering device discovery, diagnostics, logcat snapshot/follow/wait, UI hierarchy inspection, screenshots, element-targeted interactions, safe APK install/deploy, `run-as` private app files, device state/demo mode, and `screenrecord`/`scrcpy` video recording.
+- **35 agent-visible MCP tools** (+ 7 app-only UI tools) covering device discovery, diagnostics, logcat snapshot/follow/wait, UI hierarchy inspection, screenshots, element-targeted interactions, safe APK install/deploy, `run-as` private app files, device state/demo mode, and `screenrecord`/`scrcpy` video recording.
 - **Interactive MCP App Side Panel (`ui://android-adb/app.html`):**
   - **Devices tab:** Live USB/emulator/Wi-Fi device picker, Gradle variant or installed third-party package selector (including workspace-free global sidebar mode), Launch / Force-Stop / Deploy / Screen & Connectivity controls.
-  - **Live Screen tab:** 30–60 fps H.264 streaming via `scrcpy-server` + Chromium WebCodecs `VideoDecoder` on `<canvas>`, automatic `adb exec-out screencap -p` PNG fallback, and `callServerTool` polling fallback. Supports direct click-to-tap, drag-to-swipe, hardware navigation keys, toggleable SVG UI-tree bounds overlay, and capability-gated **"Attach Screen / UI Tree to Chat"**.
+  - **Live Screen tab:** 30–60 fps H.264 streaming via `scrcpy-server` + Chromium WebCodecs `VideoDecoder` on `<canvas>`, automatic `adb exec-out screencap -p` PNG fallback, and `callServerTool` polling fallback. Supports direct click-to-tap, drag-to-swipe, hardware navigation keys, toggleable SVG UI-tree bounds overlay, Figma-style **Comment** mode (hover to inspect the smallest enclosing element, pin numbered `#1`/`#2` feedback badges, and export a locally saved annotated PNG + structured UI hierarchy path via `sendMessage` or `updateModelContext`), and capability-gated **"Attach Screen / UI Tree to Chat"**.
   - **Live Logcat tab:** Real-time pushed `adb logcat -v threadtime` stream with bounded ring buffer, level/tag/regex filtering, pause/clear/auto-scroll controls, and capability-gated **"Send Logs to Agent"**.
 - **Defense-in-Depth Safety:**
   - **No generic `adb shell` tool** — every operation uses bounded argv arrays with explicit `-s <serial>`.
@@ -33,7 +33,7 @@ flowchart LR
   end
 
   subgraph Server["Single Process: dist/server.js (Bun)"]
-    MCP["MCP Stdio Server\n(35 agent tools + 6 app tools + ui:// resource)"]
+    MCP["MCP Stdio Server\n(35 agent tools + 7 app tools + ui:// resource)"]
     Core["Core ADB Modules\n(diagnostics, logcat, ui-tree, controls,\ndeploy, app-files, device-state, scrcpy, redact)"]
     WS["Embedded WS Server\n127.0.0.1:ephemeral + 256-bit token\n(refcounted streams)"]
   end
@@ -198,7 +198,7 @@ When `ADB_SKIP_INTERNAL_CONFIRM` is unset (e.g. outside Antigravity's `PreToolUs
 | `adb_scrcpy_record_start` | Mutating | Start a background `scrcpy` recording and return a handle. |
 | `adb_scrcpy_record_stop` | Mutating | Stop an active `scrcpy` recording (`SIGINT`), validate the MP4, and return its local path. |
 
-> Six additional app-only tools (`app_get_state`, `app_select_target`, `app_get_ui_tree`, `app_device_action`, `app_screen_frame`, `app_logcat_poll`) carry `_meta.ui.visibility: ["app"]` for internal MCP App panel communication and are hidden from the model.
+> Seven additional app-only tools (`app_get_state`, `app_select_target`, `app_get_ui_tree`, `app_device_action`, `app_screen_frame`, `app_logcat_poll`, `app_save_annotated_screenshot`) carry `_meta.ui.visibility: ["app"]` for internal MCP App panel communication and are hidden from the model.
 
 ---
 

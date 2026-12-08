@@ -59,6 +59,7 @@ const APP_ONLY_TOOL_NAMES = [
   'app_device_action',
   'app_screen_frame',
   'app_logcat_poll',
+  'app_save_annotated_screenshot',
 ] as const;
 
 const SAMPLE_PNG = new Uint8Array([
@@ -164,7 +165,7 @@ function parseJsonText(result: unknown): Record<string, unknown> {
 }
 
 describe('MCP server tools & resources', () => {
-  test('tools/list exposes all 35 agent tools + 6 app-only tools with valid schemas and annotations', async () => {
+  test('tools/list exposes all 35 agent tools + 7 app-only tools with valid schemas and annotations', async () => {
     const { client } = await createLinkedHarness({
       processRun: async () => ({ stdout: 'List of devices attached\n', stderr: '', exitCode: 0, code: 0 }),
     });
@@ -172,7 +173,7 @@ describe('MCP server tools & resources', () => {
     const list = await client.listTools();
     const byName = new Map(list.tools.map((t) => [t.name, t]));
 
-    expect(list.tools.length).toBe(41);
+    expect(list.tools.length).toBe(42);
 
     for (const name of AGENT_TOOL_NAMES) {
       const tool = byName.get(name);
@@ -893,5 +894,57 @@ describe('MCP server tools & resources', () => {
       })) as never,
     );
     expect(stopRes.ok).toBe(true);
+  });
+
+  test('app_save_annotated_screenshot saves valid PNGs, rejects invalid or oversized payloads, and cleans up on app.close()', async () => {
+    const { client, app } = await createLinkedHarness({
+      processRun: async () => ({ stdout: 'List of devices attached\n', stderr: '', exitCode: 0, code: 0 }),
+    });
+
+    // Valid PNG via data URL
+    const dataUrl = `data:image/png;base64,${Buffer.from(SAMPLE_PNG).toString('base64')}`;
+    const saveRes = await client.callTool({
+      name: 'app_save_annotated_screenshot',
+      arguments: { pngBase64: dataUrl, serial: 'ser1' },
+    });
+    expect(saveRes.isError).toBeUndefined();
+    const saved = parseJsonText(saveRes);
+    expect(saved.ok).toBe(true);
+    expect(saved.bytes).toBe(SAMPLE_PNG.byteLength);
+    const savedPath = String(saved.path);
+    expect(savedPath).toContain('android-adb-annotated-');
+    expect(savedPath.endsWith('/annotated.png')).toBe(true);
+    expect(await Bun.file(savedPath).exists()).toBe(true);
+    const fileBytes = new Uint8Array(await Bun.file(savedPath).arrayBuffer());
+    expect(fileBytes).toEqual(SAMPLE_PNG);
+
+    // Rejects non-PNG magic header
+    const badMagic = await client.callTool({
+      name: 'app_save_annotated_screenshot',
+      arguments: { pngBase64: Buffer.from('not a png file!').toString('base64') },
+    });
+    expect(badMagic.isError).toBe(true);
+    expect(String(parseJsonText(badMagic).message)).toContain('magic');
+
+    // Rejects invalid base64
+    const badBase64 = await client.callTool({
+      name: 'app_save_annotated_screenshot',
+      arguments: { pngBase64: '!!!invalid-base64!!!' },
+    });
+    expect(badBase64.isError).toBe(true);
+
+    // Rejects oversized (> 8 MiB) payload
+    const oversizedBuf = Buffer.alloc(8 * 1024 * 1024 + 1, 0);
+    oversizedBuf.set(SAMPLE_PNG.subarray(0, 8), 0);
+    const tooBig = await client.callTool({
+      name: 'app_save_annotated_screenshot',
+      arguments: { pngBase64: oversizedBuf.toString('base64') },
+    });
+    expect(tooBig.isError).toBe(true);
+    expect(String(parseJsonText(tooBig).message)).toContain('8 MiB');
+
+    // Temp dir is cleaned up on app.close()
+    await app.close();
+    expect(await Bun.file(savedPath).exists()).toBe(false);
   });
 });

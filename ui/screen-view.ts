@@ -1,16 +1,35 @@
+import {
+  describeOverlayNode,
+  findBestNodeAtPoint,
+  formatCommentsPayload,
+  formatOverlayNodeTooltip,
+  renderAnnotatedCanvas,
+} from './comments.ts';
 import { ScreenDecoder } from './decoder.ts';
-import { canvasPointToDevicePoint, computeContainedBox, type DevicePoint } from './helpers.ts';
+import {
+  canvasPointToDevicePoint,
+  computeContainedBox,
+  decodeBase64ToBytes,
+  type DevicePoint,
+} from './helpers.ts';
 import type {
   CallServerToolFn,
   ScreenMetaMessage,
   TransportMode,
+  UiComment,
   UiOverlayNode,
 } from './types.ts';
+
+export type ScreenViewCapabilities = {
+  canUpdateModelContext: boolean;
+  canSendMessage: boolean;
+};
 
 export type ScreenViewCallbacks = {
   callServerTool: CallServerToolFn;
   sendWsInput: (payload: Record<string, unknown>) => boolean;
   onAttachToChat?: (text: string) => Promise<void>;
+  onSendCommentsToAgent?: (text: string) => Promise<void>;
   onRecordingStateChanged?: (active: boolean) => void;
   onRequirePngFallback: (reason: string) => void;
   onStatus: (message: string, isError?: boolean) => void;
@@ -24,39 +43,74 @@ type DragState = {
   startPoint: DevicePoint;
 };
 
+type CommentDraft = {
+  editingId: number | null;
+  x: number;
+  y: number;
+  node: UiOverlayNode | null;
+  anchorClientX: number;
+  anchorClientY: number;
+};
+
 /**
  * Manages the Live Screen & UI Tree tab: responsive WebCodecs/PNG `<canvas>`,
  * click-to-tap and drag-to-swipe input, nav toolbar, clickable SVG UI-tree overlay,
- * recording banner, and `updateModelContext` chat attachment.
+ * Figma-style UI element comment pins with annotated PNG export, recording banner,
+ * and `updateModelContext` / `sendMessage` chat integration.
  */
 export class ScreenView {
   private readonly root: HTMLElement;
   private readonly callbacks: ScreenViewCallbacks;
-  private readonly canUpdateModelContext: boolean;
 
   private serial: string | null = null;
   private packageName: string | null = null;
   private deviceWidth = 0;
   private deviceHeight = 0;
+  private treeWidth = 0;
+  private treeHeight = 0;
+  private renderedBoxWidth = 0;
+  private hasPaintedFrame = false;
   private transportMode: TransportMode = 'disconnected';
   private recordingPaused = false;
   private overlayEnabled = false;
+  private commentMode = false;
   private overlayNodes: UiOverlayNode[] = [];
+  private hoveredNode: UiOverlayNode | null = null;
+  private comments: UiComment[] = [];
+  private nextCommentId = 1;
+  private highlightedCommentId: number | null = null;
+  private commentDraft: CommentDraft | null = null;
+  private isExportingComments = false;
   private canAttachToChat = false;
+  private canSendMessage = false;
 
   private stageEl!: HTMLElement;
   private canvasEl!: HTMLCanvasElement;
   private overlaySvgEl!: SVGSVGElement;
+  private hoverRectEl: SVGRectElement | null = null;
   private rippleLayerEl!: HTMLElement;
   private tooltipEl!: HTMLElement;
   private emptyEl!: HTMLElement;
+  private popoverEl!: HTMLElement;
+  private popoverTitleEl!: HTMLElement;
+  private popoverTargetEl!: HTMLElement;
+  private popoverTextareaEl!: HTMLTextAreaElement;
+  private popoverCancelBtnEl!: HTMLButtonElement;
+  private popoverPinBtnEl!: HTMLButtonElement;
+  private popoverSendBtnEl!: HTMLButtonElement;
   private recordingBannerEl!: HTMLElement;
   private transportBadgeEl!: HTMLElement;
   private fpsBadgeEl!: HTMLElement;
   private treeToggleBtnEl!: HTMLButtonElement;
+  private commentToggleBtnEl!: HTMLButtonElement;
   private refreshTreeBtnEl!: HTMLButtonElement;
   private recordBtnEl!: HTMLButtonElement;
   private attachBtnEl!: HTMLButtonElement;
+  private commentsTrayEl!: HTMLElement;
+  private commentsListEl!: HTMLElement;
+  private clearCommentsBtnEl!: HTMLButtonElement;
+  private attachCommentsBtnEl!: HTMLButtonElement;
+  private sendCommentsBtnEl!: HTMLButtonElement;
   private statusEl!: HTMLElement;
 
   private decoder: ScreenDecoder;
@@ -66,17 +120,18 @@ export class ScreenView {
 
   constructor(
     root: HTMLElement,
-    options: { canUpdateModelContext: boolean },
+    options: { canUpdateModelContext: boolean; canSendMessage?: boolean },
     callbacks: ScreenViewCallbacks,
   ) {
     this.root = root;
-    this.canUpdateModelContext = options.canUpdateModelContext;
     this.canAttachToChat = options.canUpdateModelContext;
+    this.canSendMessage = Boolean(options.canSendMessage);
     this.callbacks = callbacks;
 
     this.buildDom();
     this.decoder = new ScreenDecoder(this.canvasEl, {
       onFrameRendered: ({ width, height, mode }) => {
+        this.hasPaintedFrame = true;
         if (width > 0 && height > 0) {
           const changed = this.deviceWidth !== width || this.deviceHeight !== height;
           this.deviceWidth = width;
@@ -108,11 +163,21 @@ export class ScreenView {
 
     if (serialChanged) {
       this.decoder.reset();
+      this.hasPaintedFrame = false;
       this.deviceWidth = 0;
       this.deviceHeight = 0;
+      this.treeWidth = 0;
+      this.treeHeight = 0;
       this.overlayNodes = [];
+      this.hoveredNode = null;
+      this.comments = [];
+      this.nextCommentId = 1;
+      this.highlightedCommentId = null;
+      this.closePopover();
       this.frameTimestamps = [];
       this.renderOverlay();
+      this.syncOverlayGeometry();
+      this.renderCommentsTray();
       this.emptyEl.hidden = false;
       this.emptyEl.textContent = serial
         ? `Waiting for stream from ${serial}…`
@@ -123,11 +188,18 @@ export class ScreenView {
   }
 
   /**
-   * Sets whether `updateModelContext` chat attachment button is visible.
+   * Sets whether `updateModelContext` and `sendMessage` chat actions are visible.
    */
-  setCapabilities(canUpdateModelContext: boolean): void {
-    this.canAttachToChat = canUpdateModelContext;
-    this.attachBtnEl.hidden = !canUpdateModelContext;
+  setCapabilities(caps: boolean | ScreenViewCapabilities): void {
+    if (typeof caps === 'boolean') {
+      this.canAttachToChat = caps;
+    } else {
+      this.canAttachToChat = caps.canUpdateModelContext;
+      this.canSendMessage = caps.canSendMessage;
+    }
+    this.attachBtnEl.hidden = !this.canAttachToChat;
+    this.updatePopoverButtons();
+    this.renderCommentsTray();
     this.updateButtonStates();
   }
 
@@ -214,6 +286,7 @@ export class ScreenView {
    */
   deactivate(): void {
     this.decoder.reset();
+    this.hasPaintedFrame = false;
     this.frameTimestamps = [];
     this.updateFpsBadge();
   }
@@ -252,6 +325,9 @@ export class ScreenView {
     this.treeToggleBtnEl = this.makeToolbarBtn('UI Tree', () => {
       void this.toggleUiTree();
     });
+    this.commentToggleBtnEl = this.makeToolbarBtn('Comment', () => {
+      void this.toggleCommentMode();
+    });
     this.refreshTreeBtnEl = this.makeToolbarBtn('Reload Tree', () => {
       void this.fetchUiTree();
     });
@@ -265,13 +341,19 @@ export class ScreenView {
       void this.toggleRecording();
     });
 
-    toolGroup.append(this.treeToggleBtnEl, this.refreshTreeBtnEl, snapBtn, this.recordBtnEl);
+    toolGroup.append(
+      this.treeToggleBtnEl,
+      this.commentToggleBtnEl,
+      this.refreshTreeBtnEl,
+      snapBtn,
+      this.recordBtnEl,
+    );
 
     this.attachBtnEl = document.createElement('button');
     this.attachBtnEl.type = 'button';
     this.attachBtnEl.className = 'btn btn-primary btn-xs';
     this.attachBtnEl.textContent = 'Attach Screen / UI Tree to Chat';
-    this.attachBtnEl.hidden = !this.canUpdateModelContext;
+    this.attachBtnEl.hidden = !this.canAttachToChat;
     this.attachBtnEl.addEventListener('click', () => {
       void this.attachScreenAndTreeToChat();
     });
@@ -285,9 +367,11 @@ export class ScreenView {
     this.recordingBannerEl.textContent = 'Recording in progress… Live screen stream is paused to free the hardware encoder.';
     this.recordingBannerEl.hidden = true;
 
-    // Stage with canvas + aligned SVG overlay + ripple layer + tooltip
+    // Stage with canvas + aligned SVG overlay + ripple layer + tooltip + comment popover
     this.stageEl = document.createElement('div');
     this.stageEl.className = 'screen-stage';
+    this.stageEl.addEventListener('pointermove', (e) => this.onStagePointerMove(e));
+    this.stageEl.addEventListener('pointerleave', () => this.onStagePointerLeave());
 
     this.canvasEl = document.createElement('canvas');
     this.canvasEl.className = 'screen-canvas';
@@ -312,17 +396,23 @@ export class ScreenView {
     this.emptyEl.className = 'screen-empty';
     this.emptyEl.textContent = 'Select a device in the Devices tab to start live screen mirroring.';
 
+    this.buildPopoverDom();
+
     this.stageEl.append(
       this.canvasEl,
       this.overlaySvgEl,
       this.rippleLayerEl,
       this.tooltipEl,
+      this.popoverEl,
       this.emptyEl,
     );
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
         this.syncOverlayGeometry();
+        if (!this.popoverEl.hidden && this.commentDraft) {
+          this.positionPopover(this.commentDraft.anchorClientX, this.commentDraft.anchorClientY);
+        }
       });
       this.resizeObserver.observe(this.stageEl);
     }
@@ -337,12 +427,132 @@ export class ScreenView {
       this.makeToolbarBtn('Power', () => void this.sendKey('POWER')),
     );
 
+    // Pinned comments tray (visible below nav bar whenever comments exist)
+    this.commentsTrayEl = document.createElement('div');
+    this.commentsTrayEl.className = 'comments-tray';
+    this.commentsTrayEl.hidden = true;
+
+    this.commentsListEl = document.createElement('div');
+    this.commentsListEl.className = 'comments-list';
+
+    const trayActions = document.createElement('div');
+    trayActions.className = 'comments-tray-actions';
+
+    this.clearCommentsBtnEl = this.makeToolbarBtn('Clear', () => {
+      this.clearComments();
+    });
+
+    this.attachCommentsBtnEl = document.createElement('button');
+    this.attachCommentsBtnEl.type = 'button';
+    this.attachCommentsBtnEl.className = 'btn btn-secondary btn-xs';
+    this.attachCommentsBtnEl.hidden = !this.canAttachToChat;
+    this.attachCommentsBtnEl.addEventListener('click', () => {
+      void this.attachCommentsToChat();
+    });
+
+    this.sendCommentsBtnEl = document.createElement('button');
+    this.sendCommentsBtnEl.type = 'button';
+    this.sendCommentsBtnEl.className = 'btn btn-primary btn-xs';
+    this.sendCommentsBtnEl.hidden = !this.canSendMessage;
+    this.sendCommentsBtnEl.addEventListener('click', () => {
+      void this.sendQueuedCommentsToAgent();
+    });
+
+    trayActions.append(this.clearCommentsBtnEl, this.attachCommentsBtnEl, this.sendCommentsBtnEl);
+    this.commentsTrayEl.append(this.commentsListEl, trayActions);
+
     this.statusEl = document.createElement('div');
     this.statusEl.className = 'inline-status';
     this.statusEl.hidden = true;
 
-    layout.append(topBar, this.recordingBannerEl, this.stageEl, navBar, this.statusEl);
+    layout.append(
+      topBar,
+      this.recordingBannerEl,
+      this.stageEl,
+      navBar,
+      this.commentsTrayEl,
+      this.statusEl,
+    );
     this.root.appendChild(layout);
+  }
+
+  private buildPopoverDom(): void {
+    this.popoverEl = document.createElement('div');
+    this.popoverEl.className = 'comment-popover';
+    this.popoverEl.hidden = true;
+    for (const evtName of ['pointerdown', 'pointerup', 'click', 'pointermove'] as const) {
+      this.popoverEl.addEventListener(evtName, (e) => {
+        e.stopPropagation();
+        if (evtName === 'pointermove') {
+          this.tooltipEl.hidden = true;
+        }
+      });
+    }
+
+    const header = document.createElement('div');
+    header.className = 'comment-popover-header';
+    this.popoverTitleEl = document.createElement('div');
+    this.popoverTitleEl.className = 'comment-popover-title';
+    this.popoverTargetEl = document.createElement('div');
+    this.popoverTargetEl.className = 'comment-popover-target mono';
+    header.append(this.popoverTitleEl, this.popoverTargetEl);
+
+    this.popoverTextareaEl = document.createElement('textarea');
+    this.popoverTextareaEl.className = 'input-control comment-popover-input';
+    this.popoverTextareaEl.rows = 3;
+    this.popoverTextareaEl.placeholder = 'Describe the UI change…';
+    this.popoverTextareaEl.addEventListener('keydown', (e) => {
+      if (e.isComposing) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closePopover();
+        return;
+      }
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        if (this.canSendMessage && this.callbacks.onSendCommentsToAgent) {
+          e.preventDefault();
+          void this.sendPopoverCommentNow();
+        }
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        this.confirmPinPopover();
+      }
+    });
+
+    const actions = document.createElement('div');
+    actions.className = 'comment-popover-actions';
+
+    this.popoverCancelBtnEl = this.makeToolbarBtn('Cancel', () => {
+      this.closePopover();
+    });
+
+    const rightActions = document.createElement('div');
+    rightActions.className = 'toolbar-group';
+
+    this.popoverPinBtnEl = document.createElement('button');
+    this.popoverPinBtnEl.type = 'button';
+    this.popoverPinBtnEl.className = 'btn btn-secondary btn-xs';
+    this.popoverPinBtnEl.textContent = 'Pin (#1)';
+    this.popoverPinBtnEl.addEventListener('click', () => {
+      this.confirmPinPopover();
+    });
+
+    this.popoverSendBtnEl = document.createElement('button');
+    this.popoverSendBtnEl.type = 'button';
+    this.popoverSendBtnEl.className = 'btn btn-primary btn-xs';
+    this.popoverSendBtnEl.textContent = 'Send now';
+    this.popoverSendBtnEl.hidden = !this.canSendMessage;
+    this.popoverSendBtnEl.addEventListener('click', () => {
+      void this.sendPopoverCommentNow();
+    });
+
+    rightActions.append(this.popoverPinBtnEl, this.popoverSendBtnEl);
+    actions.append(this.popoverCancelBtnEl, rightActions);
+
+    this.popoverEl.append(header, this.popoverTextareaEl, actions);
   }
 
   private makeToolbarBtn(label: string, onClick: () => void): HTMLButtonElement {
@@ -357,11 +567,13 @@ export class ScreenView {
   private updateButtonStates(): void {
     const disabled = !this.serial;
     this.treeToggleBtnEl.disabled = disabled;
+    this.commentToggleBtnEl.disabled = disabled;
     this.refreshTreeBtnEl.disabled = disabled;
     this.recordBtnEl.disabled = disabled;
     if (this.attachBtnEl) {
       this.attachBtnEl.disabled = disabled || !this.canAttachToChat;
     }
+    this.updateTrayButtonStates();
   }
 
   private recordFrameTick(mode: 'h264' | 'png' | 'polling'): void {
@@ -380,31 +592,95 @@ export class ScreenView {
     this.fpsBadgeEl.textContent = fps > 0 ? `${fps} fps` : '-- fps';
   }
 
+  private getCoordSpace(): { width: number; height: number } {
+    if (this.treeWidth > 0 && this.treeHeight > 0) {
+      return { width: this.treeWidth, height: this.treeHeight };
+    }
+    if (this.deviceWidth > 0 && this.deviceHeight > 0) {
+      return { width: this.deviceWidth, height: this.deviceHeight };
+    }
+    return { width: 0, height: 0 };
+  }
+
   private syncOverlayGeometry(): void {
+    const coord = this.getCoordSpace();
+    const aspectW = this.deviceWidth > 0 ? this.deviceWidth : coord.width;
+    const aspectH = this.deviceHeight > 0 ? this.deviceHeight : coord.height;
     const rect = this.canvasEl.getBoundingClientRect();
-    const box = computeContainedBox(rect.width, rect.height, this.deviceWidth, this.deviceHeight);
-    if (!box || this.deviceWidth <= 0 || this.deviceHeight <= 0) {
+    const box = computeContainedBox(rect.width, rect.height, aspectW, aspectH);
+    const shouldShow = this.overlayEnabled || this.commentMode || this.comments.length > 0;
+    if (!box || coord.width <= 0 || coord.height <= 0) {
       this.overlaySvgEl.style.display = 'none';
       return;
     }
-    this.overlaySvgEl.setAttribute('viewBox', `0 0 ${this.deviceWidth} ${this.deviceHeight}`);
+    const prevWidth = this.renderedBoxWidth;
+    this.renderedBoxWidth = box.width;
+    this.overlaySvgEl.setAttribute('viewBox', `0 0 ${coord.width} ${coord.height}`);
     this.overlaySvgEl.style.left = `${box.offsetX}px`;
     this.overlaySvgEl.style.top = `${box.offsetY}px`;
     this.overlaySvgEl.style.width = `${box.width}px`;
     this.overlaySvgEl.style.height = `${box.height}px`;
-    this.overlaySvgEl.style.display = this.overlayEnabled ? 'block' : 'none';
+    this.overlaySvgEl.style.display = shouldShow ? 'block' : 'none';
+    if (this.comments.length > 0 && Math.abs(prevWidth - box.width) > 4) {
+      this.renderOverlay();
+    }
+  }
+
+  private onStagePointerMove(e: PointerEvent): void {
+    if (!this.commentMode || !this.serial) return;
+    if (!this.popoverEl.hidden && this.popoverEl.contains(e.target as Node)) {
+      this.tooltipEl.hidden = true;
+      return;
+    }
+    const coord = this.getCoordSpace();
+    if (coord.width <= 0 || coord.height <= 0) return;
+
+    const rect = this.canvasEl.getBoundingClientRect();
+    const pt = canvasPointToDevicePoint(e.clientX, e.clientY, rect, coord.width, coord.height);
+    if (!pt) {
+      if (this.hoveredNode !== null) {
+        this.hoveredNode = null;
+        this.updateCommentHoverSvg();
+      }
+      this.tooltipEl.hidden = true;
+      return;
+    }
+
+    const best = findBestNodeAtPoint(this.overlayNodes, pt.x, pt.y);
+    if (best !== this.hoveredNode) {
+      this.hoveredNode = best;
+      this.updateCommentHoverSvg();
+    }
+    if (best) {
+      this.tooltipEl.textContent = formatOverlayNodeTooltip(best);
+      this.tooltipEl.hidden = false;
+      this.moveNodeTooltip(e);
+    } else {
+      this.tooltipEl.hidden = true;
+    }
+  }
+
+  private onStagePointerLeave(): void {
+    if (this.hoveredNode !== null) {
+      this.hoveredNode = null;
+      this.updateCommentHoverSvg();
+    }
+    if (this.commentMode) {
+      this.tooltipEl.hidden = true;
+    }
   }
 
   private onPointerDown(e: PointerEvent): void {
-    if (e.button !== 0 || !this.serial || this.deviceWidth <= 0 || this.deviceHeight <= 0) return;
+    if (e.button !== 0 || !this.serial) return;
+    const coord = this.getCoordSpace();
+    if (coord.width <= 0 || coord.height <= 0) return;
+
     const rect = this.canvasEl.getBoundingClientRect();
-    const point = canvasPointToDevicePoint(
-      e.clientX,
-      e.clientY,
-      rect,
-      this.deviceWidth,
-      this.deviceHeight,
-    );
+    const targetW = this.commentMode ? coord.width : this.deviceWidth;
+    const targetH = this.commentMode ? coord.height : this.deviceHeight;
+    if (targetW <= 0 || targetH <= 0) return;
+
+    const point = canvasPointToDevicePoint(e.clientX, e.clientY, rect, targetW, targetH);
     if (!point) return;
 
     this.drag = {
@@ -426,7 +702,22 @@ export class ScreenView {
     const drag = this.drag;
     this.drag = null;
 
-    if (!this.serial || this.deviceWidth <= 0 || this.deviceHeight <= 0) return;
+    if (!this.serial) return;
+
+    if (this.commentMode) {
+      const coord = this.getCoordSpace();
+      if (coord.width <= 0 || coord.height <= 0) return;
+      const rect = this.canvasEl.getBoundingClientRect();
+      const pt = canvasPointToDevicePoint(e.clientX, e.clientY, rect, coord.width, coord.height, {
+        clamp: true,
+      });
+      if (!pt) return;
+      const node = findBestNodeAtPoint(this.overlayNodes, pt.x, pt.y);
+      this.openPopoverForNewComment(pt.x, pt.y, node, e.clientX, e.clientY);
+      return;
+    }
+
+    if (this.deviceWidth <= 0 || this.deviceHeight <= 0) return;
     const rect = this.canvasEl.getBoundingClientRect();
     const dist = Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY);
 
@@ -551,13 +842,36 @@ export class ScreenView {
   private async toggleUiTree(): Promise<void> {
     this.overlayEnabled = !this.overlayEnabled;
     this.treeToggleBtnEl.classList.toggle('is-active', this.overlayEnabled);
-    this.refreshTreeBtnEl.hidden = !this.overlayEnabled;
+    this.refreshTreeBtnEl.hidden = !(this.overlayEnabled || this.commentMode);
     if (!this.overlayEnabled) {
       this.tooltipEl.hidden = true;
+      this.renderOverlay();
       this.syncOverlayGeometry();
       return;
     }
     await this.fetchUiTree();
+  }
+
+  private async toggleCommentMode(): Promise<void> {
+    this.commentMode = !this.commentMode;
+    this.commentToggleBtnEl.classList.toggle('is-active', this.commentMode);
+    this.stageEl.classList.toggle('is-comment-mode', this.commentMode);
+    this.refreshTreeBtnEl.hidden = !(this.overlayEnabled || this.commentMode);
+
+    if (!this.commentMode) {
+      this.hoveredNode = null;
+      this.tooltipEl.hidden = true;
+      this.closePopover();
+      this.renderOverlay();
+      this.syncOverlayGeometry();
+      return;
+    }
+
+    this.renderOverlay();
+    this.syncOverlayGeometry();
+    if (this.overlayNodes.length === 0 && this.serial) {
+      await this.fetchUiTree();
+    }
   }
 
   private async fetchUiTree(): Promise<void> {
@@ -572,6 +886,17 @@ export class ScreenView {
         return;
       }
       this.overlayNodes = Array.isArray(res.nodes) ? (res.nodes as UiOverlayNode[]) : [];
+      if (typeof res.width === 'number' && res.width > 0 && typeof res.height === 'number' && res.height > 0) {
+        this.treeWidth = res.width;
+        this.treeHeight = res.height;
+      } else if (this.overlayNodes.length > 0) {
+        const maxRight = Math.max(...this.overlayNodes.map((n) => n.right));
+        const maxBottom = Math.max(...this.overlayNodes.map((n) => n.bottom));
+        if (maxRight > this.deviceWidth || maxBottom > this.deviceHeight) {
+          this.treeWidth = maxRight;
+          this.treeHeight = maxBottom;
+        }
+      }
       this.renderOverlay();
       this.syncOverlayGeometry();
       this.showStatus(`Loaded ${this.overlayNodes.length} UI nodes.`, false);
@@ -582,54 +907,161 @@ export class ScreenView {
 
   private renderOverlay(): void {
     this.overlaySvgEl.textContent = '';
-    if (!this.overlayEnabled || this.overlayNodes.length === 0) return;
+    this.hoverRectEl = null;
 
     const svgNs = 'http://www.w3.org/2000/svg';
-    for (const node of this.overlayNodes) {
-      const w = node.right - node.left;
-      const h = node.bottom - node.top;
-      if (w <= 0 || h <= 0) continue;
 
-      const rect = document.createElementNS(svgNs, 'rect');
-      rect.setAttribute('x', String(node.left));
-      rect.setAttribute('y', String(node.top));
-      rect.setAttribute('width', String(w));
-      rect.setAttribute('height', String(h));
-      rect.setAttribute(
-        'class',
-        `ui-node-rect${node.clickable ? ' is-clickable' : ''}${node.focused ? ' is-focused' : ''}`,
-      );
+    if (this.overlayEnabled && this.overlayNodes.length > 0) {
+      for (const node of this.overlayNodes) {
+        const w = node.right - node.left;
+        const h = node.bottom - node.top;
+        if (w <= 0 || h <= 0) continue;
 
-      rect.addEventListener('mouseenter', (ev) => {
-        this.showNodeTooltip(node, ev);
-      });
-      rect.addEventListener('mousemove', (ev) => {
-        this.moveNodeTooltip(ev);
-      });
-      rect.addEventListener('mouseleave', () => {
-        this.tooltipEl.hidden = true;
-      });
-      rect.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        const cx = Math.floor((node.left + node.right) / 2);
-        const cy = Math.floor((node.top + node.bottom) / 2);
-        this.spawnRipple(ev.clientX, ev.clientY);
-        void this.dispatchTap(cx, cy);
-      });
+        const rect = document.createElementNS(svgNs, 'rect');
+        rect.setAttribute('x', String(node.left));
+        rect.setAttribute('y', String(node.top));
+        rect.setAttribute('width', String(w));
+        rect.setAttribute('height', String(h));
+        rect.setAttribute(
+          'class',
+          `ui-node-rect${this.commentMode ? '' : ' is-interactive'}${node.clickable ? ' is-clickable' : ''}${node.focused ? ' is-focused' : ''}`,
+        );
 
-      this.overlaySvgEl.appendChild(rect);
+        if (!this.commentMode) {
+          rect.addEventListener('mouseenter', (ev) => {
+            this.showNodeTooltip(node, ev);
+          });
+          rect.addEventListener('mousemove', (ev) => {
+            this.moveNodeTooltip(ev);
+          });
+          rect.addEventListener('mouseleave', () => {
+            this.tooltipEl.hidden = true;
+          });
+          rect.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            const cx = Math.floor((node.left + node.right) / 2);
+            const cy = Math.floor((node.top + node.bottom) / 2);
+            this.spawnRipple(ev.clientX, ev.clientY);
+            void this.dispatchTap(cx, cy);
+          });
+        }
+
+        this.overlaySvgEl.appendChild(rect);
+      }
+    }
+
+    if (this.commentMode) {
+      const hoverRect = document.createElementNS(svgNs, 'rect');
+      hoverRect.setAttribute('class', 'comment-hover-rect');
+      hoverRect.style.display = 'none';
+      this.hoverRectEl = hoverRect;
+      this.overlaySvgEl.appendChild(hoverRect);
+      this.updateCommentHoverSvg();
+    }
+
+    if (this.comments.length > 0) {
+      const coord = this.getCoordSpace();
+      const coordW = coord.width || 1080;
+      const coordH = coord.height || 2400;
+      const unit = coordW / Math.max(120, this.renderedBoxWidth || 300);
+      const pillH = Math.max(18 * unit, 18);
+      const fontSize = Math.max(11 * unit, 11);
+      const margin = 4 * unit;
+
+      for (const comment of this.comments) {
+        const group = document.createElementNS(svgNs, 'g');
+        group.setAttribute(
+          'class',
+          `comment-pin-group${this.highlightedCommentId === comment.id ? ' is-highlighted' : ''}`,
+        );
+        group.setAttribute('data-comment-id', String(comment.id));
+
+        let anchorX: number;
+        let anchorY: number;
+
+        if (comment.node && comment.node.right > comment.node.left && comment.node.bottom > comment.node.top) {
+          const boxRect = document.createElementNS(svgNs, 'rect');
+          boxRect.setAttribute('x', String(comment.node.left));
+          boxRect.setAttribute('y', String(comment.node.top));
+          boxRect.setAttribute('width', String(comment.node.right - comment.node.left));
+          boxRect.setAttribute('height', String(comment.node.bottom - comment.node.top));
+          boxRect.setAttribute('class', 'comment-pin-rect');
+          group.appendChild(boxRect);
+
+          anchorX = comment.node.left;
+          anchorY = comment.node.top - pillH * 0.55;
+        } else {
+          const pointRing = document.createElementNS(svgNs, 'circle');
+          pointRing.setAttribute('cx', String(comment.x));
+          pointRing.setAttribute('cy', String(comment.y));
+          pointRing.setAttribute('r', String(9 * unit));
+          pointRing.setAttribute('class', 'comment-pin-point');
+          group.appendChild(pointRing);
+
+          anchorX = comment.x + 6 * unit;
+          anchorY = comment.y - pillH * 0.85;
+        }
+
+        const label = `#${comment.id}`;
+        const pillW = Math.max(pillH, (label.length * 7.2 + 12) * unit);
+        const pillX = Math.max(margin, Math.min(coordW - pillW - margin, anchorX));
+        const pillY = Math.max(margin, Math.min(coordH - pillH - margin, anchorY));
+
+        const badgeGroup = document.createElementNS(svgNs, 'g');
+        badgeGroup.setAttribute('class', 'comment-pin-badge');
+
+        const pillRect = document.createElementNS(svgNs, 'rect');
+        pillRect.setAttribute('x', String(pillX));
+        pillRect.setAttribute('y', String(pillY));
+        pillRect.setAttribute('width', String(pillW));
+        pillRect.setAttribute('height', String(pillH));
+        pillRect.setAttribute('rx', String(pillH / 2));
+        pillRect.setAttribute('ry', String(pillH / 2));
+        pillRect.setAttribute('class', 'comment-pin-pill');
+
+        const pillText = document.createElementNS(svgNs, 'text');
+        pillText.setAttribute('x', String(pillX + pillW / 2));
+        pillText.setAttribute('y', String(pillY + pillH / 2));
+        pillText.setAttribute('font-size', String(fontSize));
+        pillText.setAttribute('class', 'comment-pin-label');
+        pillText.textContent = label;
+
+        badgeGroup.append(pillRect, pillText);
+        badgeGroup.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+        badgeGroup.addEventListener('pointerup', (ev) => ev.stopPropagation());
+        badgeGroup.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          this.openPopoverForEditComment(comment, ev.clientX, ev.clientY);
+        });
+
+        group.appendChild(badgeGroup);
+        this.overlaySvgEl.appendChild(group);
+      }
     }
   }
 
+  private updateCommentHoverSvg(): void {
+    if (!this.hoverRectEl) return;
+    const node = this.hoveredNode;
+    if (!node || !this.commentMode) {
+      this.hoverRectEl.style.display = 'none';
+      return;
+    }
+    const w = node.right - node.left;
+    const h = node.bottom - node.top;
+    if (w <= 0 || h <= 0) {
+      this.hoverRectEl.style.display = 'none';
+      return;
+    }
+    this.hoverRectEl.setAttribute('x', String(node.left));
+    this.hoverRectEl.setAttribute('y', String(node.top));
+    this.hoverRectEl.setAttribute('width', String(w));
+    this.hoverRectEl.setAttribute('height', String(h));
+    this.hoverRectEl.style.display = 'block';
+  }
+
   private showNodeTooltip(node: UiOverlayNode, ev: MouseEvent): void {
-    const parts = [
-      node.className || 'Node',
-      node.resourceId ? `#${node.resourceId}` : '',
-      node.text ? `text=${JSON.stringify(node.text)}` : '',
-      node.contentDesc ? `desc=${JSON.stringify(node.contentDesc)}` : '',
-      `[${node.left},${node.top}][${node.right},${node.bottom}]`,
-    ].filter(Boolean);
-    this.tooltipEl.textContent = parts.join(' ');
+    this.tooltipEl.textContent = formatOverlayNodeTooltip(node);
     this.tooltipEl.hidden = false;
     this.moveNodeTooltip(ev);
   }
@@ -727,6 +1159,464 @@ export class ScreenView {
       this.showStatus('Screen snapshot & UI tree attached to chat context.', false);
     } catch (err) {
       this.showStatus(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
+  private openPopoverForNewComment(
+    x: number,
+    y: number,
+    node: UiOverlayNode | null,
+    clientX: number,
+    clientY: number,
+  ): void {
+    this.commentDraft = {
+      editingId: null,
+      x,
+      y,
+      node,
+      anchorClientX: clientX,
+      anchorClientY: clientY,
+    };
+    const nextNum = this.nextCommentId;
+    this.popoverTitleEl.textContent = `Comment #${nextNum}`;
+    this.popoverTargetEl.textContent = node
+      ? `${describeOverlayNode(node)} [${node.left},${node.top}][${node.right},${node.bottom}]`
+      : `Point (${x}, ${y})`;
+    this.popoverTextareaEl.value = '';
+    this.popoverPinBtnEl.textContent = `Pin (#${nextNum})`;
+    this.updatePopoverButtons();
+    this.popoverEl.hidden = false;
+    this.tooltipEl.hidden = true;
+    this.positionPopover(clientX, clientY);
+    queueMicrotask(() => this.popoverTextareaEl.focus());
+  }
+
+  private openPopoverForEditComment(comment: UiComment, clientX?: number, clientY?: number): void {
+    const fallbackPt = this.clientPointForComment(comment);
+    const anchorX = clientX ?? fallbackPt.clientX;
+    const anchorY = clientY ?? fallbackPt.clientY;
+    this.commentDraft = {
+      editingId: comment.id,
+      x: comment.x,
+      y: comment.y,
+      node: comment.node,
+      anchorClientX: anchorX,
+      anchorClientY: anchorY,
+    };
+    this.popoverTitleEl.textContent = `Edit comment #${comment.id}`;
+    this.popoverTargetEl.textContent = comment.node
+      ? `${describeOverlayNode(comment.node)} [${comment.node.left},${comment.node.top}][${comment.node.right},${comment.node.bottom}]`
+      : `Point (${comment.x}, ${comment.y})`;
+    this.popoverTextareaEl.value = comment.text;
+    this.popoverPinBtnEl.textContent = `Save (#${comment.id})`;
+    this.updatePopoverButtons();
+    this.popoverEl.hidden = false;
+    this.tooltipEl.hidden = true;
+    this.positionPopover(anchorX, anchorY);
+    queueMicrotask(() => {
+      this.popoverTextareaEl.focus();
+      this.popoverTextareaEl.select();
+    });
+  }
+
+  private clientPointForComment(comment: UiComment): { clientX: number; clientY: number } {
+    const stageRect = this.stageEl.getBoundingClientRect();
+    const coord = this.getCoordSpace();
+    const aspectW = this.deviceWidth > 0 ? this.deviceWidth : coord.width;
+    const aspectH = this.deviceHeight > 0 ? this.deviceHeight : coord.height;
+    const box = computeContainedBox(stageRect.width, stageRect.height, aspectW, aspectH);
+    if (!box || coord.width <= 0 || coord.height <= 0) {
+      return { clientX: stageRect.left + stageRect.width / 2, clientY: stageRect.top + 40 };
+    }
+    const targetX = comment.node ? Math.floor((comment.node.left + comment.node.right) / 2) : comment.x;
+    const targetY = comment.node ? comment.node.top : comment.y;
+    return {
+      clientX: stageRect.left + box.offsetX + (targetX / coord.width) * box.width,
+      clientY: stageRect.top + box.offsetY + (targetY / coord.height) * box.height,
+    };
+  }
+
+  private positionPopover(clientX: number, clientY: number): void {
+    const stageRect = this.stageEl.getBoundingClientRect();
+    const stageW = this.stageEl.clientWidth || stageRect.width;
+    const stageH = this.stageEl.clientHeight || stageRect.height;
+    const popW = this.popoverEl.offsetWidth || Math.min(260, Math.max(180, stageW - 16));
+    const popH = this.popoverEl.offsetHeight || 150;
+    const relX = clientX - stageRect.left;
+    const relY = clientY - stageRect.top;
+
+    let left = relX + 10;
+    if (left + popW + 8 > stageW) {
+      left = relX - popW - 10;
+    }
+    left = Math.max(8, Math.min(Math.max(8, stageW - popW - 8), left));
+
+    let top = relY + 10;
+    if (top + popH + 8 > stageH) {
+      top = relY - popH - 10;
+    }
+    top = Math.max(8, Math.min(Math.max(8, stageH - popH - 8), top));
+
+    this.popoverEl.style.left = `${left}px`;
+    this.popoverEl.style.top = `${top}px`;
+  }
+
+  private closePopover(): void {
+    this.commentDraft = null;
+    this.popoverEl.hidden = true;
+    this.popoverTextareaEl.value = '';
+  }
+
+  private updatePopoverButtons(): void {
+    const canSend = this.canSendMessage && Boolean(this.callbacks.onSendCommentsToAgent);
+    this.popoverSendBtnEl.hidden = !canSend;
+    const busy = this.isExportingComments;
+    this.popoverCancelBtnEl.disabled = busy;
+    this.popoverPinBtnEl.disabled = busy;
+    this.popoverSendBtnEl.disabled = busy || !this.serial;
+  }
+
+  private confirmPinPopover(): void {
+    if (!this.commentDraft || this.isExportingComments) return;
+    const text = this.popoverTextareaEl.value.trim();
+    if (!text) {
+      this.popoverTextareaEl.focus();
+      return;
+    }
+
+    if (this.commentDraft.editingId !== null) {
+      const targetId = this.commentDraft.editingId;
+      this.comments = this.comments.map((c) => (c.id === targetId ? { ...c, text } : c));
+      this.closePopover();
+      this.renderOverlay();
+      this.syncOverlayGeometry();
+      this.renderCommentsTray();
+      this.showStatus(`Updated comment #${targetId}.`, false);
+      return;
+    }
+
+    const newComment: UiComment = {
+      id: this.nextCommentId++,
+      text,
+      x: this.commentDraft.x,
+      y: this.commentDraft.y,
+      node: this.commentDraft.node,
+    };
+    this.comments = [...this.comments, newComment];
+    this.closePopover();
+    this.renderOverlay();
+    this.syncOverlayGeometry();
+    this.renderCommentsTray();
+    this.showStatus(`Pinned comment #${newComment.id}.`, false);
+  }
+
+  private async sendPopoverCommentNow(): Promise<void> {
+    if (!this.commentDraft || !this.serial || !this.callbacks.onSendCommentsToAgent || this.isExportingComments) {
+      return;
+    }
+    const text = this.popoverTextareaEl.value.trim();
+    if (!text) {
+      this.popoverTextareaEl.focus();
+      return;
+    }
+
+    const editingId = this.commentDraft.editingId;
+    const commentToSend: UiComment = {
+      id: editingId ?? this.nextCommentId,
+      text,
+      x: this.commentDraft.x,
+      y: this.commentDraft.y,
+      node: this.commentDraft.node,
+    };
+
+    this.isExportingComments = true;
+    this.updatePopoverButtons();
+    this.updateTrayButtonStates();
+
+    try {
+      const shotInfo = await this.exportAnnotatedScreenshot([commentToSend]);
+      const payload = formatCommentsPayload({
+        serial: this.serial,
+        packageName: this.packageName,
+        ...shotInfo,
+        comments: [commentToSend],
+      });
+      await this.callbacks.onSendCommentsToAgent(payload);
+
+      if (editingId !== null) {
+        this.comments = this.comments.filter((c) => c.id !== editingId);
+        if (this.comments.length === 0) {
+          this.nextCommentId = 1;
+        }
+      }
+      this.closePopover();
+      this.renderOverlay();
+      this.syncOverlayGeometry();
+      this.renderCommentsTray();
+      this.showStatus(`Sent comment #${commentToSend.id} to agent.`, false);
+    } catch (err) {
+      this.showStatus(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      this.isExportingComments = false;
+      this.updatePopoverButtons();
+      this.updateTrayButtonStates();
+    }
+  }
+
+  private renderCommentsTray(): void {
+    const count = this.comments.length;
+    this.commentsTrayEl.hidden = count === 0;
+    this.commentsListEl.textContent = '';
+
+    if (count === 0) {
+      this.updateTrayButtonStates();
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    for (const comment of this.comments) {
+      const row = document.createElement('div');
+      row.className = 'comment-item';
+      row.addEventListener('click', () => {
+        this.openPopoverForEditComment(comment);
+      });
+      row.addEventListener('mouseenter', () => {
+        this.setHighlightedComment(comment.id);
+      });
+      row.addEventListener('mouseleave', () => {
+        this.setHighlightedComment(null);
+      });
+
+      const badge = document.createElement('span');
+      badge.className = 'comment-num-badge mono';
+      badge.textContent = `#${comment.id}`;
+
+      const body = document.createElement('div');
+      body.className = 'comment-item-body';
+
+      const target = document.createElement('div');
+      target.className = 'comment-item-target mono';
+      target.textContent = describeOverlayNode(comment.node, { x: comment.x, y: comment.y });
+
+      const textEl = document.createElement('div');
+      textEl.className = 'comment-item-text';
+      textEl.textContent = comment.text;
+
+      body.append(target, textEl);
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'comment-delete-btn';
+      delBtn.textContent = '×';
+      delBtn.title = `Delete comment #${comment.id}`;
+      delBtn.ariaLabel = `Delete comment #${comment.id}`;
+      delBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.deleteComment(comment.id);
+      });
+
+      row.append(badge, body, delBtn);
+      fragment.appendChild(row);
+    }
+    this.commentsListEl.appendChild(fragment);
+
+    this.attachCommentsBtnEl.textContent = `Attach (${count})`;
+    this.attachCommentsBtnEl.hidden = !this.canAttachToChat;
+    this.sendCommentsBtnEl.textContent = `Send to Agent (${count})`;
+    this.sendCommentsBtnEl.hidden = !this.canSendMessage;
+    this.updateTrayButtonStates();
+  }
+
+  private updateTrayButtonStates(): void {
+    const empty = this.comments.length === 0;
+    const busy = this.isExportingComments;
+    this.clearCommentsBtnEl.disabled = empty || busy;
+    this.attachCommentsBtnEl.disabled = empty || busy || !this.serial || !this.canAttachToChat;
+    this.sendCommentsBtnEl.disabled =
+      empty || busy || !this.serial || !this.canSendMessage || !this.callbacks.onSendCommentsToAgent;
+  }
+
+  private setHighlightedComment(commentId: number | null): void {
+    this.highlightedCommentId = commentId;
+    for (const el of this.overlaySvgEl.querySelectorAll('.comment-pin-group')) {
+      const idAttr = Number(el.getAttribute('data-comment-id'));
+      el.classList.toggle('is-highlighted', commentId !== null && idAttr === commentId);
+    }
+  }
+
+  private deleteComment(commentId: number): void {
+    if (this.commentDraft?.editingId === commentId) {
+      this.closePopover();
+    }
+    this.comments = this.comments.filter((c) => c.id !== commentId);
+    if (this.comments.length === 0) {
+      this.nextCommentId = 1;
+    }
+    if (this.highlightedCommentId === commentId) {
+      this.highlightedCommentId = null;
+    }
+    this.renderOverlay();
+    this.syncOverlayGeometry();
+    this.renderCommentsTray();
+  }
+
+  private clearComments(): void {
+    this.comments = [];
+    this.nextCommentId = 1;
+    this.highlightedCommentId = null;
+    this.closePopover();
+    this.renderOverlay();
+    this.syncOverlayGeometry();
+    this.renderCommentsTray();
+  }
+
+  private async exportAnnotatedScreenshot(comments: readonly UiComment[]): Promise<{
+    annotatedPath?: string;
+    annotatedBytes?: number;
+    rawPath?: string;
+    rawBytes?: number;
+  }> {
+    if (!this.serial) return {};
+
+    let bitmapToClose: ImageBitmap | null = null;
+    try {
+      let source: CanvasImageSource | null = null;
+      let sourceWidth = 0;
+      let sourceHeight = 0;
+
+      if (this.hasPaintedFrame && this.canvasEl.width > 0 && this.canvasEl.height > 0) {
+        source = this.canvasEl;
+        sourceWidth = this.canvasEl.width;
+        sourceHeight = this.canvasEl.height;
+      } else {
+        const frameRes = await this.callbacks.callServerTool('app_screen_frame', {
+          serial: this.serial,
+        });
+        if (frameRes.ok !== false && typeof frameRes.dataBase64 === 'string' && frameRes.dataBase64) {
+          const bytes = decodeBase64ToBytes(frameRes.dataBase64);
+          const blob = new Blob([bytes.buffer], { type: 'image/png' });
+          if (typeof createImageBitmap === 'function') {
+            bitmapToClose = await createImageBitmap(blob);
+            source = bitmapToClose;
+            sourceWidth = bitmapToClose.width;
+            sourceHeight = bitmapToClose.height;
+          } else {
+            const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+              const el = new Image();
+              el.onload = () => resolve(el);
+              el.onerror = () => reject(new Error('Failed to decode fallback PNG frame.'));
+              el.src = `data:image/png;base64,${frameRes.dataBase64}`;
+            });
+            source = img;
+            sourceWidth = img.naturalWidth;
+            sourceHeight = img.naturalHeight;
+          }
+          if (this.deviceWidth === 0 && sourceWidth > 0 && sourceHeight > 0) {
+            this.deviceWidth = sourceWidth;
+            this.deviceHeight = sourceHeight;
+            this.syncOverlayGeometry();
+          }
+        }
+      }
+
+      if (source && sourceWidth > 0 && sourceHeight > 0) {
+        const coord = this.getCoordSpace();
+        const dataUrl = renderAnnotatedCanvas({
+          source,
+          sourceWidth,
+          sourceHeight,
+          coordWidth: coord.width || sourceWidth,
+          coordHeight: coord.height || sourceHeight,
+          comments,
+        });
+        const saveRes = await this.callbacks.callServerTool('app_save_annotated_screenshot', {
+          pngBase64: dataUrl,
+          serial: this.serial,
+        });
+        if (saveRes.ok !== false && typeof saveRes.path === 'string') {
+          return {
+            annotatedPath: saveRes.path,
+            annotatedBytes: typeof saveRes.bytes === 'number' ? saveRes.bytes : 0,
+          };
+        }
+      }
+    } catch {
+      // Fall back cleanly to raw device screenshot below.
+    } finally {
+      if (bitmapToClose) {
+        bitmapToClose.close();
+      }
+    }
+
+    const rawRes = await this.callbacks.callServerTool('app_device_action', {
+      action: 'screenshot',
+      serial: this.serial,
+    });
+    if (rawRes.ok !== false && typeof rawRes.path === 'string') {
+      return {
+        rawPath: rawRes.path,
+        rawBytes: typeof rawRes.bytes === 'number' ? rawRes.bytes : 0,
+      };
+    }
+    return {};
+  }
+
+  private async attachCommentsToChat(): Promise<void> {
+    if (!this.serial || !this.callbacks.onAttachToChat || this.comments.length === 0 || this.isExportingComments) {
+      return;
+    }
+    this.isExportingComments = true;
+    this.updateTrayButtonStates();
+    this.updatePopoverButtons();
+    try {
+      const shotInfo = await this.exportAnnotatedScreenshot(this.comments);
+      const payload = formatCommentsPayload({
+        serial: this.serial,
+        packageName: this.packageName,
+        ...shotInfo,
+        comments: this.comments,
+      });
+      await this.callbacks.onAttachToChat(payload);
+      this.showStatus(`Attached ${this.comments.length} comment(s) to chat context.`, false);
+    } catch (err) {
+      this.showStatus(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      this.isExportingComments = false;
+      this.updateTrayButtonStates();
+      this.updatePopoverButtons();
+    }
+  }
+
+  private async sendQueuedCommentsToAgent(): Promise<void> {
+    if (
+      !this.serial ||
+      !this.callbacks.onSendCommentsToAgent ||
+      this.comments.length === 0 ||
+      this.isExportingComments
+    ) {
+      return;
+    }
+    const count = this.comments.length;
+    this.isExportingComments = true;
+    this.updateTrayButtonStates();
+    this.updatePopoverButtons();
+    try {
+      const shotInfo = await this.exportAnnotatedScreenshot(this.comments);
+      const payload = formatCommentsPayload({
+        serial: this.serial,
+        packageName: this.packageName,
+        ...shotInfo,
+        comments: this.comments,
+      });
+      await this.callbacks.onSendCommentsToAgent(payload);
+      this.clearComments();
+      this.showStatus(`Sent ${count} comment(s) with annotated screenshot to agent.`, false);
+    } catch (err) {
+      this.showStatus(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      this.isExportingComments = false;
+      this.updateTrayButtonStates();
+      this.updatePopoverButtons();
     }
   }
 

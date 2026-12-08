@@ -1,5 +1,6 @@
-import { rm } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import {
   listAdbDevices,
@@ -57,6 +58,7 @@ import {
   captureUiXml,
   getUiTree,
   parseUiHierarchy,
+  parseUiScreenDimensions,
   projectUiXmlBounded,
 } from '../core/ui-tree.ts';
 import type { AdbMcpConfig } from '../runtime/config.ts';
@@ -199,6 +201,7 @@ const TOOL_ANNOTATIONS: Record<string, ToolAnnotations> = {
   app_device_action: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   app_screen_frame: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   app_logcat_poll: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  app_save_annotated_screenshot: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
 };
 
 const openPanelSchema: McpToolDefinition = {
@@ -359,6 +362,21 @@ const appToolSchemas: McpToolDefinition[] = [
     annotations: TOOL_ANNOTATIONS.app_logcat_poll,
     _meta: appOnlyMeta,
   },
+  {
+    name: 'app_save_annotated_screenshot',
+    description: 'Save a client-annotated PNG screenshot to a private temporary directory and return its local path.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pngBase64: { type: 'string', description: 'Base64-encoded PNG image (or data URL).' },
+        serial: { type: 'string', description: 'Optional target ADB serial.' },
+      },
+      required: ['pngBase64'],
+      additionalProperties: false,
+    },
+    annotations: TOOL_ANNOTATIONS.app_save_annotated_screenshot,
+    _meta: appOnlyMeta,
+  },
 ];
 
 function defaultSleep(ms: number): Promise<void> {
@@ -476,7 +494,7 @@ function hasAnyRecording(raw: string, serial?: string): boolean {
 }
 
 /**
- * Creates the full MCP tool registry (35 agent-visible tools + 6 app-only UI tools)
+ * Creates the full MCP tool registry (35 agent-visible tools + 7 app-only UI tools)
  * with dependency injection for unit and integration testing.
  */
 export function createAdbToolRegistry(deps: AdbToolRegistryDeps) {
@@ -1213,6 +1231,7 @@ export function createAdbToolRegistry(deps: AdbToolRegistryDeps) {
         };
       }
       const nodes = parseUiHierarchy(capture.xml, packageName);
+      const dims = parseUiScreenDimensions(capture.xml);
       const filter = typeof input.filter === 'string' ? input.filter : '';
       const projection = projectUiXmlBounded(
         capture.xml,
@@ -1242,6 +1261,7 @@ export function createAdbToolRegistry(deps: AdbToolRegistryDeps) {
         ok: true,
         serial,
         package: packageName,
+        ...(dims ? { width: dims.width, height: dims.height } : {}),
         nodes,
         summary,
         partial,
@@ -1543,6 +1563,70 @@ export function createAdbToolRegistry(deps: AdbToolRegistryDeps) {
         lines: filtered,
         partial: raw.isStdoutTruncated,
       };
+    }
+
+    if (name === 'app_save_annotated_screenshot') {
+      if (typeof input.serial === 'string' && input.serial.trim()) {
+        validateSerialFormat(input.serial);
+      }
+      const rawBase64 = typeof input.pngBase64 === 'string' ? input.pngBase64.trim() : '';
+      if (!rawBase64) {
+        return {
+          ok: false,
+          tool: 'app_save_annotated_screenshot',
+          message: 'pngBase64 is required.',
+        };
+      }
+      const stripped = rawBase64.replace(/^data:image\/png;base64,/i, '').replace(/\s+/g, '');
+      const MAX_ANNOTATED_BYTES = 8 * 1024 * 1024;
+      const maxBase64Chars = Math.ceil((MAX_ANNOTATED_BYTES * 4) / 3) + 4;
+      if (stripped.length === 0 || stripped.length > maxBase64Chars) {
+        return {
+          ok: false,
+          tool: 'app_save_annotated_screenshot',
+          message: 'Annotated PNG exceeds 8 MiB limit or is empty.',
+        };
+      }
+      if (stripped.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(stripped)) {
+        return {
+          ok: false,
+          tool: 'app_save_annotated_screenshot',
+          message: 'Invalid base64 PNG payload.',
+        };
+      }
+      const bytes = Buffer.from(stripped, 'base64');
+      if (bytes.byteLength < 8 || bytes.byteLength > MAX_ANNOTATED_BYTES) {
+        return {
+          ok: false,
+          tool: 'app_save_annotated_screenshot',
+          message: 'Annotated PNG decoded size must be between 8 bytes and 8 MiB.',
+        };
+      }
+      const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+      for (let i = 0; i < PNG_MAGIC.length; i += 1) {
+        if (bytes[i] !== PNG_MAGIC[i]) {
+          return {
+            ok: false,
+            tool: 'app_save_annotated_screenshot',
+            message: 'Invalid PNG magic header.',
+          };
+        }
+      }
+      const dir = await mkdtemp(join(tmpdir(), 'android-adb-annotated-'));
+      try {
+        await chmod(dir, 0o700);
+        const filePath = join(dir, 'annotated.png');
+        await writeFile(filePath, bytes, { mode: 0o600 });
+        trackedCaptureDirs.add(dir);
+        return {
+          ok: true,
+          path: filePath,
+          bytes: bytes.byteLength,
+        };
+      } catch (err) {
+        await rm(dir, { recursive: true, force: true }).catch(() => {});
+        throw err;
+      }
     }
 
     throw new Error(`Unknown app tool: ${name}`);

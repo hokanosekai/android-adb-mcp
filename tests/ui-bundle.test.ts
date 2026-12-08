@@ -9,12 +9,18 @@ import {
   createResourceRegistry,
 } from '../src/mcp/resources.ts';
 import {
+  describeOverlayNode,
+  findBestNodeAtPoint,
+  formatCommentsPayload,
+} from '../ui/comments.ts';
+import {
   appendLogLines,
   canvasPointToDevicePoint,
   concatAnnexBConfigAndFrame,
   filterLogLines,
   parseBinaryScreenFrame,
 } from '../ui/helpers.ts';
+import type { UiOverlayNode } from '../ui/types.ts';
 
 const REPO_ROOT = resolve(import.meta.dir, '..');
 const DIST_DIR = join(REPO_ROOT, 'dist');
@@ -124,6 +130,137 @@ describe('ui/helpers', () => {
       mode: 'png',
       payload: pngBytes,
     });
+  });
+});
+
+describe('ui/comments', () => {
+  const container: UiOverlayNode = {
+    left: 0,
+    top: 0,
+    right: 1080,
+    bottom: 2400,
+    text: '',
+    contentDesc: '',
+    resourceId: 'content',
+    className: 'FrameLayout',
+    clickable: false,
+    enabled: true,
+    focused: false,
+    hierarchyPath: 'FrameLayout#content',
+  };
+
+  const buttonWrapper: UiOverlayNode = {
+    left: 100,
+    top: 200,
+    right: 500,
+    bottom: 320,
+    text: '',
+    contentDesc: '',
+    resourceId: '',
+    className: 'View',
+    clickable: false,
+    enabled: true,
+    focused: false,
+    hierarchyPath: 'FrameLayout#content > View',
+  };
+
+  const button: UiOverlayNode = {
+    left: 100,
+    top: 200,
+    right: 500,
+    bottom: 320,
+    text: 'Sign In',
+    contentDesc: 'Sign In Button',
+    resourceId: 'btn_login',
+    className: 'Button',
+    clickable: true,
+    enabled: true,
+    focused: true,
+    hierarchyPath: 'FrameLayout#content > Button#btn_login[text="Sign In"]',
+  };
+
+  const equalSiblingA: UiOverlayNode = {
+    left: 600,
+    top: 400,
+    right: 800,
+    bottom: 500,
+    text: 'First',
+    contentDesc: '',
+    resourceId: '',
+    className: 'TextView',
+    clickable: false,
+    enabled: true,
+    focused: false,
+    hierarchyPath: 'FrameLayout#content > TextView[text="First"]',
+  };
+
+  const equalSiblingB: UiOverlayNode = {
+    left: 600,
+    top: 400,
+    right: 800,
+    bottom: 500,
+    text: 'Second',
+    contentDesc: '',
+    resourceId: '',
+    className: 'TextView',
+    clickable: false,
+    enabled: true,
+    focused: false,
+    hierarchyPath: 'FrameLayout#content > TextView[text="Second"]',
+  };
+
+  test('findBestNodeAtPoint picks smallest enclosing node, applies tie-breakers, and returns null on miss', () => {
+    const nodes = [container, buttonWrapper, button, equalSiblingA, equalSiblingB];
+
+    // Smallest area wins over full-screen container, and semantic/clickable Button beats equal-area plain View wrapper.
+    expect(findBestNodeAtPoint(nodes, 250, 260)).toBe(button);
+
+    // Equal area + equal score tie-breaks to later document order (deeper/topmost child).
+    expect(findBestNodeAtPoint(nodes, 700, 450)).toBe(equalSiblingB);
+
+    // Outside button, inside container -> container.
+    expect(findBestNodeAtPoint(nodes, 20, 20)).toBe(container);
+
+    // Complete miss -> null.
+    expect(findBestNodeAtPoint(nodes, 2000, 2000)).toBeNull();
+    expect(findBestNodeAtPoint(nodes, Number.NaN, 100)).toBeNull();
+  });
+
+  test('describeOverlayNode summarizes element labels and fallback points cleanly', () => {
+    expect(describeOverlayNode(button)).toBe('Button#btn_login "Sign In"');
+    expect(describeOverlayNode({ ...button, text: '' })).toBe('Button#btn_login desc="Sign In Button"');
+    expect(describeOverlayNode(null, { x: 120, y: 340 })).toBe('Screen point (120, 340)');
+  });
+
+  test('formatCommentsPayload emits concise structured text without base64', () => {
+    const text = formatCommentsPayload({
+      serial: 'emulator-5554',
+      packageName: 'com.example.app',
+      annotatedPath: '/tmp/android-adb-annotated-abc/annotated.png',
+      annotatedBytes: 4096,
+      comments: [
+        { id: 1, text: 'Increase horizontal padding', x: 300, y: 260, node: button },
+        { id: 2, text: 'Check top bar spacing', x: 540, y: 40, node: null },
+      ],
+    });
+
+    expect(text).toContain('Device: emulator-5554');
+    expect(text).toContain('Package: com.example.app');
+    expect(text).toContain(
+      'Annotated Screenshot PNG: /tmp/android-adb-annotated-abc/annotated.png (4096 bytes)',
+    );
+    expect(text).toContain('#1: Increase horizontal padding');
+    expect(text).toContain('className: Button');
+    expect(text).toContain('resourceId: btn_login');
+    expect(text).toContain('text: "Sign In"');
+    expect(text).toContain('contentDesc: "Sign In Button"');
+    expect(text).toContain('flags: clickable=true, enabled=true, focused=true');
+    expect(text).toContain('bounds: [100,200][500,320]');
+    expect(text).toContain('center: (300, 260)');
+    expect(text).toContain('hierarchyPath: FrameLayout#content > Button#btn_login[text="Sign In"]');
+    expect(text).toContain('#2: Check top bar spacing');
+    expect(text).toContain('point: (540, 40)');
+    expect(text).not.toContain('data:image/png');
   });
 });
 
@@ -261,7 +398,8 @@ describe('dist bundles & standalone execution', () => {
       expect(toolNames).toContain('adb_open_panel');
       expect(toolNames).toContain('adb_list_devices');
       expect(toolNames).toContain('app_get_state');
-      expect(toolNames.length).toBe(41);
+      expect(toolNames).toContain('app_save_annotated_screenshot');
+      expect(toolNames.length).toBe(42);
 
       sendRpc({ jsonrpc: '2.0', id: 3, method: 'resources/list', params: {} });
       const resListResp = (await readResponseById(3)) as {

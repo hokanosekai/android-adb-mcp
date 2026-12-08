@@ -10,7 +10,7 @@ describe('Android UI tree projection', () => {
     expect(projection.includes('resource-id="com.example')).toBe(false);
   });
 
-  test('parses structured overlay nodes with pixel bounds and redacts secrets', () => {
+  test('parses structured overlay nodes with pixel bounds, hierarchyPath, and redacts secrets', () => {
     const xml = '<hierarchy><node package="com.example.app" class="android.widget.Button" resource-id="com.example.app:id/btn" text="Bearer abcdefghijklmnopqrstuvwxyz123456" content-desc="Submit" bounds="[10,20][110,80]" clickable="true" enabled="true" focused="true"/><node package="com.other.app" class="android.widget.TextView" text="foreign" bounds="[0,0][10,10]"/></hierarchy>';
     const overlay = parseUiHierarchy(xml, 'com.example.app');
     expect(overlay).toEqual([{
@@ -25,7 +25,32 @@ describe('Android UI tree projection', () => {
       clickable: true,
       enabled: true,
       focused: true,
+      hierarchyPath: 'Button#btn[text="Bearer [REDACTED:bearer]"]',
     }]);
+    expect(overlay[0]?.hierarchyPath).not.toContain('abcdefghijklmnopqrstuvwxyz');
+  });
+
+  test('populates nested hierarchyPath and skips redundant plain View wrappers when depth exceeds 8', () => {
+    const xml = [
+      '<hierarchy>',
+      '<node package="com.example.app" class="android.widget.FrameLayout" resource-id="android:id/content" bounds="[0,0][1080,2400]">',
+      '<node package="com.example.app" class="android.view.View" bounds="[0,0][1080,2400]">',
+      '<node package="com.example.app" class="android.view.View" bounds="[0,0][1080,2400]">',
+      '<node package="com.example.app" class="android.view.View" bounds="[0,0][1080,2400]">',
+      '<node package="com.example.app" class="android.widget.HorizontalScrollView" bounds="[0,100][1080,300]">',
+      '<node package="com.example.app" class="android.view.View" bounds="[0,100][1080,300]">',
+      '<node package="com.example.app" class="android.view.View" bounds="[0,100][1080,300]">',
+      '<node package="com.example.app" class="android.view.View" clickable="true" bounds="[20,120][220,200]">',
+      '<node package="com.example.app" class="android.widget.TextView" text="Home" bounds="[40,130][200,190]"/>',
+      '</node></node></node></node></node></node></node></node>',
+      '</hierarchy>',
+    ].join('');
+    const overlay = parseUiHierarchy(xml, 'com.example.app');
+    const leaf = overlay.at(-1)!;
+    expect(leaf.text).toBe('Home');
+    expect(leaf.hierarchyPath).toBe(
+      'FrameLayout#content > HorizontalScrollView > View[clickable] > TextView[text="Home"]',
+    );
   });
 
   test('refuses to capture when the requested package is not in the focused window', async () => {

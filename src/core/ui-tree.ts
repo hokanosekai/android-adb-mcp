@@ -42,6 +42,7 @@ export type UiOverlayNode = {
   clickable: boolean;
   enabled: boolean;
   focused: boolean;
+  hierarchyPath: string;
 };
 export type UiQuery = { text?: string; desc?: string; id?: string; exact?: boolean };
 
@@ -105,22 +106,78 @@ export function parseUiNodes(xml: string, packageName?: string): UiNode[] {
   return nodes;
 }
 
+function truncateHierarchyLabel(value: string, maxLen = 32): string {
+  const singleLine = value.replace(/\s+/g, ' ').trim();
+  if (singleLine.length <= maxLen) return singleLine;
+  return `${singleLine.slice(0, maxLen - 1)}…`;
+}
+
+function formatHierarchySegment(attrs: Record<string, string>): { label: string; isPlainView: boolean } {
+  const cls = shortClass(attrs.class ?? '') || 'Node';
+  const id = shortResourceId(attrs['resource-id'] ?? '');
+  const text = attrs.text ?? '';
+  const desc = attrs['content-desc'] ?? '';
+  const clickable = attrs.clickable === 'true';
+
+  let label = cls;
+  if (id) label += `#${id}`;
+  if (text) {
+    label += `[text=${JSON.stringify(truncateHierarchyLabel(text))}]`;
+  } else if (desc) {
+    label += `[desc=${JSON.stringify(truncateHierarchyLabel(desc))}]`;
+  } else if (clickable) {
+    label += '[clickable]';
+  }
+
+  const isPlainView = cls === 'View' && !id && !text && !desc && !clickable;
+  return { label, isPlainView };
+}
+
+function buildHierarchyPath(segments: ReadonlyArray<{ label: string; isPlainView: boolean }>): string {
+  if (segments.length === 0) return '';
+  let kept = segments;
+  if (kept.length > 8) {
+    const leaf = kept[kept.length - 1];
+    const filteredAncestors = kept.slice(0, -1).filter((seg) => !seg.isPlainView);
+    kept = [...filteredAncestors, leaf];
+  }
+  let labels = kept.map((seg) => seg.label);
+  if (labels.length > 8) {
+    labels = [...labels.slice(0, 2), '…', ...labels.slice(-5)];
+  }
+  const joined = redact(labels.join(' > '));
+  if (joined.length <= 280) return joined;
+  return `${joined.slice(0, 279)}…`;
+}
+
+/** Extracts screen dimensions from the root UI node bounds when present. */
+export function parseUiScreenDimensions(xml: string): { width: number; height: number } | null {
+  const match = xml.match(/<node\b[^>]*bounds=(["'])(.*?)\1/);
+  const bounds = parseBounds(match?.[2]);
+  if (!bounds || bounds.x2 <= 0 || bounds.y2 <= 0) return null;
+  return { width: bounds.x2, height: bounds.y2 };
+}
+
 /** Structured overlay nodes with pixel bounds for rendering interactive SVG hit-boxes in the side panel. */
 export function parseUiHierarchy(xml: string, packageName?: string): UiOverlayNode[] {
   const nodes: UiOverlayNode[] = [];
-  const scope: boolean[] = [];
+  const stack: Array<{ inScope: boolean; segment: { label: string; isPlainView: boolean } | null }> = [];
   let seenTags = 0;
   for (const match of xml.matchAll(/<\/?([A-Za-z_][\w:.-]*)([^<>]*?)\s*\/?>/g)) {
     if (++seenTags > 20_000) break;
     const whole = match[0];
-    if (whole.startsWith('</')) { scope.pop(); continue; }
+    if (whole.startsWith('</')) { stack.pop(); continue; }
     const attrs: Record<string, string> = {};
     for (const attr of match[2].matchAll(/([\w:.-]+)\s*=\s*(["'])(.*?)\2/g)) attrs[attr[1]] = redact(decodeXml(attr[3]));
-    const parentInScope = scope.at(-1) ?? true;
+    const parentInScope = stack.at(-1)?.inScope ?? true;
     const inScope = parentInScope && (!packageName || !attrs.package || attrs.package === packageName);
-    if (inScope && match[1] === 'node') {
+    const segment = inScope && match[1] === 'node' ? formatHierarchySegment(attrs) : null;
+    if (segment) {
       const bounds = parseBounds(attrs.bounds);
       if (bounds) {
+        const ancestorSegments = stack
+          .map((entry) => entry.segment)
+          .filter((entry): entry is { label: string; isPlainView: boolean } => entry !== null);
         nodes.push({
           left: bounds.x1,
           top: bounds.y1,
@@ -133,10 +190,11 @@ export function parseUiHierarchy(xml: string, packageName?: string): UiOverlayNo
           clickable: attrs.clickable === 'true',
           enabled: attrs.enabled !== 'false',
           focused: attrs.focused === 'true',
+          hierarchyPath: buildHierarchyPath([...ancestorSegments, segment]),
         });
       }
     }
-    if (!whole.endsWith('/>')) scope.push(inScope);
+    if (!whole.endsWith('/>')) stack.push({ inScope, segment });
   }
   return nodes;
 }

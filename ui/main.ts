@@ -191,7 +191,7 @@ function bootstrap(): void {
 
   const screenView = new ScreenView(
     screenPane,
-    { canUpdateModelContext: false },
+    { canUpdateModelContext: false, canSendMessage: false },
     {
       callServerTool,
       sendWsInput: (payload) => sendWsJson(payload),
@@ -199,6 +199,15 @@ function bootstrap(): void {
         await app.updateModelContext({
           content: [{ type: 'text', text }],
         });
+      },
+      onSendCommentsToAgent: async (text) => {
+        const res = await app.sendMessage({
+          role: 'user',
+          content: [{ type: 'text', text }],
+        });
+        if (res.isError) {
+          throw new Error('Host rejected chat message.');
+        }
       },
       onRecordingStateChanged: (active) => {
         panelState = { ...panelState, recordingActive: active };
@@ -676,7 +685,10 @@ function bootstrap(): void {
       await app.connect();
       applyHostContext(app.getHostContext());
       const caps = app.getHostCapabilities();
-      screenView.setCapabilities(Boolean(caps?.updateModelContext));
+      screenView.setCapabilities({
+        canUpdateModelContext: Boolean(caps?.updateModelContext),
+        canSendMessage: Boolean(caps?.message),
+      });
       logcatView.setCapabilities(Boolean(caps?.message));
     } catch (err) {
       setFooter(

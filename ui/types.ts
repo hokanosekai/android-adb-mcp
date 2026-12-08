@@ -46,6 +46,15 @@ export type UiOverlayNode = {
   clickable: boolean;
   enabled: boolean;
   focused: boolean;
+  hierarchyPath?: string;
+};
+
+export type UiComment = {
+  id: number;
+  text: string;
+  x: number;
+  y: number;
+  node: UiOverlayNode | null;
 };
 
 export type ScreenMetaMessage = {
