@@ -104,10 +104,36 @@ async function readBoundedStream(
     combined.set(chunk, offset);
     offset += chunk.byteLength;
   }
+  let view: Uint8Array = combined;
+  if (truncated && view.length > 0) {
+    view = trimIncompleteUtf8Tail(view);
+  }
   return {
-    text: new TextDecoder('utf-8', { fatal: false }).decode(combined),
+    text: new TextDecoder('utf-8', { fatal: false }).decode(view),
     truncated,
   };
+}
+
+function trimIncompleteUtf8Tail(bytes: Uint8Array): Uint8Array {
+  let contCount = 0;
+  const minScan = Math.max(0, bytes.length - 4);
+  for (let i = bytes.length - 1; i >= minScan; i -= 1) {
+    const b = bytes[i];
+    if ((b & 0x80) === 0) return bytes;
+    if ((b & 0xc0) === 0x80) {
+      contCount += 1;
+      continue;
+    }
+    let expectedLen = 0;
+    if ((b & 0xe0) === 0xc0) expectedLen = 2;
+    else if ((b & 0xf0) === 0xe0) expectedLen = 3;
+    else if ((b & 0xf8) === 0xf0) expectedLen = 4;
+    if (expectedLen > 0 && 1 + contCount < expectedLen) {
+      return bytes.subarray(0, i);
+    }
+    return bytes;
+  }
+  return bytes;
 }
 
 /**
@@ -129,10 +155,20 @@ export function createBunProcessRun(options: { maxBytes?: number } = {}): Proces
 
     const abortController = new AbortController();
     let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let killEscalationTimer: ReturnType<typeof setTimeout> | undefined;
 
+    void proc.exited.then(
+      () => {
+        if (killEscalationTimer) clearTimeout(killEscalationTimer);
+      },
+      () => {
+        if (killEscalationTimer) clearTimeout(killEscalationTimer);
+      },
+    );
+
     const timeoutPromise = new Promise<never>((_, reject) => {
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         timedOut = true;
         try {
           proc.kill('SIGTERM');
@@ -156,10 +192,6 @@ export function createBunProcessRun(options: { maxBytes?: number } = {}): Proces
       if (typeof timer.unref === 'function') {
         timer.unref();
       }
-      proc.exited.then(
-        () => clearTimeout(timer),
-        () => clearTimeout(timer),
-      );
     });
 
     try {
@@ -184,7 +216,7 @@ export function createBunProcessRun(options: { maxBytes?: number } = {}): Proces
 
       return await Promise.race([runPromise, timeoutPromise]);
     } finally {
-      if (killEscalationTimer) clearTimeout(killEscalationTimer);
+      if (timer) clearTimeout(timer);
     }
   };
 }
@@ -241,6 +273,7 @@ export function createBunLogcatSpawn(): BunLogcatSpawn {
             if (finished) return { done: true, value: undefined };
             while (true) {
               const { done, value } = await reader.read();
+              if (finished) return { done: true, value: undefined };
               if (done) {
                 finished = true;
                 reader.releaseLock();

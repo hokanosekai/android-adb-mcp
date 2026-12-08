@@ -77,7 +77,7 @@ export class WorkspaceResolver {
     }
 
     for (const uri of this.roots) {
-      if (!uri.startsWith('file://')) continue;
+      if (!/^file:\/\//i.test(uri)) continue;
       let localPath: string;
       try {
         localPath = fileURLToPath(uri);

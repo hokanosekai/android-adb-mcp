@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -133,6 +133,43 @@ describe('createBunProcessRun', () => {
     expect(result.isStderrTruncated).toBe(true);
     expect(result.exitCode).toBe(0);
   });
+
+  test('escalates to SIGKILL when a timed-out process traps SIGTERM', async () => {
+    const dir = await makeTempDir('sigkill-');
+    const pidFile = join(dir, 'child.pid');
+    const run = createBunProcessRun();
+    const start = Date.now();
+
+    await expect(
+      run(['sh', '-c', `echo $$ > "${pidFile}"; trap "" TERM; exec sleep 5`], { timeoutMs: 80 }),
+    ).rejects.toThrow(/timed out/i);
+
+    const pid = Number.parseInt((await readFile(pidFile, 'utf8')).trim(), 10);
+    expect(Number.isFinite(pid) && pid > 0).toBe(true);
+
+    let alive = true;
+    for (let i = 0; i < 40; i += 1) {
+      try {
+        process.kill(pid, 0);
+        await Bun.sleep(20);
+      } catch {
+        alive = false;
+        break;
+      }
+    }
+
+    expect(alive).toBe(false);
+    expect(Date.now() - start).toBeLessThan(1000);
+  });
+
+  test('trims incomplete trailing multi-byte UTF-8 sequence when truncated', async () => {
+    const run = createBunProcessRun({ maxBytes: 5 });
+    const result = await run(['sh', '-c', 'printf "abcdé"'], { timeoutMs: 5000 });
+
+    expect(result.stdout).toBe('abcd');
+    expect(result.stdout.includes('\uFFFD')).toBe(false);
+    expect(result.isStdoutTruncated).toBe(true);
+  });
 });
 
 describe('createBunLogcatSpawn', () => {
@@ -262,7 +299,7 @@ describe('WorkspaceResolver', () => {
     cliResolver.setRoots([
       'https://example.com/ignored',
       pathToFileURL(join(cliDir, 'does-not-exist')).href,
-      pathToFileURL(rootDir).href,
+      pathToFileURL(rootDir).href.replace(/^file:/, 'FILE:'),
     ]);
     expect(await cliResolver.resolve()).toBe(rootDir);
 
