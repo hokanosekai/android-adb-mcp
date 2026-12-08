@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { AdbWsServer } from '../stream/ws-server.ts';
 
 export const APP_RESOURCE_URI = 'ui://android-adb/app.html';
@@ -37,7 +38,7 @@ function candidateHtmlPaths(configuredPath?: string): string[] {
   if (configuredPath && configuredPath.trim()) {
     candidates.push(resolve(configuredPath.trim()));
   }
-  const moduleDir = dirname(new URL(import.meta.url).pathname);
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
   candidates.push(
     join(moduleDir, 'app.html'),
     resolve(moduleDir, '../dist/app.html'),
