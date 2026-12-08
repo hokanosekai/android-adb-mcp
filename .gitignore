@@ -1,0 +1,7 @@
+node_modules/
+.DS_Store
+*.tmp
+.env
+coverage/
+# Keep dist/ tracked for zero-install plugin usage
+!dist/

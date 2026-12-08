@@ -1,0 +1,25 @@
+{
+  "name": "android-adb-mcp",
+  "version": "0.1.0",
+  "description": "Standalone Android ADB MCP server, live side-panel MCP App, and Antigravity safety plugin",
+  "type": "module",
+  "private": false,
+  "license": "MIT",
+  "scripts": {
+    "build:server": "bun build src/server.ts --target=bun --outfile=dist/server.js",
+    "build:hook": "bun build src/hooks/pre-tool-use.ts --target=bun --outfile=dist/pre-tool-use.js",
+    "build:ui": "bun run scripts/build-ui.ts",
+    "build": "bun run build:ui && bun run build:server && bun run build:hook",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.8.0"
+  }
+}
