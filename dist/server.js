@@ -16354,9 +16354,13 @@ async function storeKeyForWorkspace(root, statFn) {
 // src/stream/scrcpy-protocol.ts
 var MAX_SCRCPY_PACKET_BYTES = 16 * 1024 * 1024;
 var SCRCPY_CODEC_H264 = 1748121140;
-var FLAG_CONFIG = 1n << 63n;
-var FLAG_KEYFRAME = 1n << 62n;
-var PTS_MASK = (1n << 62n) - 1n;
+var LEGACY_FLAG_CONFIG = 1n << 63n;
+var LEGACY_FLAG_KEYFRAME = 1n << 62n;
+var LEGACY_PTS_MASK = (1n << 62n) - 1n;
+var V5_FLAG_SIZE = 1n << 63n;
+var V5_FLAG_CONFIG = 1n << 62n;
+var V5_FLAG_KEYFRAME = 1n << 61n;
+var V5_PTS_MASK = (1n << 61n) - 1n;
 var PNG_MAGIC = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
 function decodeNullTrimmedUtf8(bytes) {
   const nullIndex = bytes.indexOf(0);
@@ -16369,14 +16373,18 @@ function toUpperHex2(value) {
 
 class ScrcpyVideoParser {
   maxPacketBytes;
+  protocol;
   state = "dummy";
   buffer = new Uint8Array(64 * 1024);
   readOffset = 0;
   writeOffset = 0;
   deviceName = "";
+  codecId = 0;
+  codecName = "";
   currentHeader = null;
   constructor(options = {}) {
     this.maxPacketBytes = Math.max(1024, options.maxPacketBytes ?? MAX_SCRCPY_PACKET_BYTES);
+    this.protocol = options.protocol ?? "legacy";
   }
   available() {
     return this.writeOffset - this.readOffset;
@@ -16441,6 +16449,16 @@ class ScrcpyVideoParser {
         continue;
       }
       if (this.state === "video_meta") {
+        if (this.protocol === "v5") {
+          if (this.available() < 4)
+            break;
+          const view = new DataView(this.buffer.buffer, this.buffer.byteOffset + this.readOffset, 4);
+          this.codecId = view.getUint32(0, false);
+          this.codecName = String.fromCharCode(this.buffer[this.readOffset], this.buffer[this.readOffset + 1], this.buffer[this.readOffset + 2], this.buffer[this.readOffset + 3]);
+          this.readOffset += 4;
+          this.state = "packet_header";
+          continue;
+        }
         if (this.available() < 12)
           break;
         const view = new DataView(this.buffer.buffer, this.buffer.byteOffset + this.readOffset, 12);
@@ -16448,6 +16466,8 @@ class ScrcpyVideoParser {
         const width = view.getUint32(4, false);
         const height = view.getUint32(8, false);
         const codecName = String.fromCharCode(this.buffer[this.readOffset], this.buffer[this.readOffset + 1], this.buffer[this.readOffset + 2], this.buffer[this.readOffset + 3]);
+        this.codecId = codecId;
+        this.codecName = codecName;
         this.readOffset += 12;
         this.state = "packet_header";
         events.push({
@@ -16467,14 +16487,35 @@ class ScrcpyVideoParser {
           break;
         const view = new DataView(this.buffer.buffer, this.buffer.byteOffset + this.readOffset, 12);
         const ptsAndFlags = view.getBigUint64(0, false);
+        if (this.protocol === "v5" && (ptsAndFlags & V5_FLAG_SIZE) !== 0n) {
+          const width = view.getUint32(4, false);
+          const height = view.getUint32(8, false);
+          this.readOffset += 12;
+          events.push({
+            type: "meta",
+            meta: {
+              deviceName: this.deviceName,
+              codecId: this.codecId,
+              codecName: this.codecName,
+              width,
+              height
+            }
+          });
+          continue;
+        }
         const packetSize = view.getUint32(8, false);
         if (packetSize > this.maxPacketBytes) {
           throw new Error(`Scrcpy packet size ${packetSize} bytes exceeds max limit of ${this.maxPacketBytes} bytes.`);
         }
-        this.currentHeader = {
-          isConfig: (ptsAndFlags & FLAG_CONFIG) !== 0n,
-          isKeyframe: (ptsAndFlags & FLAG_KEYFRAME) !== 0n,
-          ptsUs: ptsAndFlags & PTS_MASK,
+        this.currentHeader = this.protocol === "v5" ? {
+          isConfig: (ptsAndFlags & V5_FLAG_CONFIG) !== 0n,
+          isKeyframe: (ptsAndFlags & V5_FLAG_KEYFRAME) !== 0n,
+          ptsUs: ptsAndFlags & V5_PTS_MASK,
+          packetSize
+        } : {
+          isConfig: (ptsAndFlags & LEGACY_FLAG_CONFIG) !== 0n,
+          isKeyframe: (ptsAndFlags & LEGACY_FLAG_KEYFRAME) !== 0n,
+          ptsUs: ptsAndFlags & LEGACY_PTS_MASK,
           packetSize
         };
         this.readOffset += 12;
@@ -18731,7 +18772,10 @@ function startScreenStream(options, callbacks, deps = {}) {
           return;
         }
         activeSocket = socket;
-        const parser = new ScrcpyVideoParser;
+        const majorVersion = Number.parseInt(version.split(".")[0] ?? "0", 10);
+        const parser = new ScrcpyVideoParser({
+          protocol: Number.isFinite(majorVersion) && majorVersion >= 5 ? "v5" : "legacy"
+        });
         let receivedAnyBytes = false;
         let streamWidth = 0;
         let streamHeight = 0;
@@ -18770,8 +18814,17 @@ function startScreenStream(options, callbacks, deps = {}) {
                     finish(hasEmittedVideo ? "error" : "fallback");
                     return;
                   }
+                  const sizeChanged = streamWidth !== event.meta.width || streamHeight !== event.meta.height;
                   streamWidth = event.meta.width;
                   streamHeight = event.meta.height;
+                  if (emittedMeta && sizeChanged) {
+                    callbacks.onMeta({
+                      mode: "h264",
+                      width: streamWidth,
+                      height: streamHeight,
+                      codec: latestCodec
+                    });
+                  }
                 } else if (event.type === "packet") {
                   const pkt = event.packet;
                   if (pkt.isConfig) {

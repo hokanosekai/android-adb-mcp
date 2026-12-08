@@ -618,7 +618,10 @@ export function startScreenStream(
         }
 
         activeSocket = socket;
-        const parser = new ScrcpyVideoParser();
+        const majorVersion = Number.parseInt(version.split('.')[0] ?? '0', 10);
+        const parser = new ScrcpyVideoParser({
+          protocol: Number.isFinite(majorVersion) && majorVersion >= 5 ? 'v5' : 'legacy',
+        });
         let receivedAnyBytes = false;
         let streamWidth = 0;
         let streamHeight = 0;
@@ -656,8 +659,17 @@ export function startScreenStream(
                     finish(hasEmittedVideo ? 'error' : 'fallback');
                     return;
                   }
+                  const sizeChanged = streamWidth !== event.meta.width || streamHeight !== event.meta.height;
                   streamWidth = event.meta.width;
                   streamHeight = event.meta.height;
+                  if (emittedMeta && sizeChanged) {
+                    callbacks.onMeta({
+                      mode: 'h264',
+                      width: streamWidth,
+                      height: streamHeight,
+                      codec: latestCodec,
+                    });
+                  }
                 } else if (event.type === 'packet') {
                   const pkt = event.packet;
                   if (pkt.isConfig) {

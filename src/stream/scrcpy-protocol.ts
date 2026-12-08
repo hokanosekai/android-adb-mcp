@@ -20,11 +20,20 @@ export type ScrcpyParseEvent =
   | { type: 'meta'; meta: ScrcpyStreamMeta }
   | { type: 'packet'; packet: ScrcpyVideoPacket };
 
+export type ScrcpyProtocolVersion = 'legacy' | 'v5';
+
 type ParserState = 'dummy' | 'device_name' | 'video_meta' | 'packet_header' | 'packet_payload';
 
-const FLAG_CONFIG = 1n << 63n;
-const FLAG_KEYFRAME = 1n << 62n;
-const PTS_MASK = (1n << 62n) - 1n;
+const LEGACY_FLAG_CONFIG = 1n << 63n;
+const LEGACY_FLAG_KEYFRAME = 1n << 62n;
+const LEGACY_PTS_MASK = (1n << 62n) - 1n;
+
+// scrcpy v5+ sends a 4-byte codecId followed by 12-byte headers where bit 63 indicates a
+// resolution packet ([4B flags][4B BE width][4B BE height]), bit 62 = config, bit 61 = keyframe.
+const V5_FLAG_SIZE = 1n << 63n;
+const V5_FLAG_CONFIG = 1n << 62n;
+const V5_FLAG_KEYFRAME = 1n << 61n;
+const V5_PTS_MASK = (1n << 61n) - 1n;
 
 const PNG_MAGIC = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -44,11 +53,14 @@ function toUpperHex2(value: number): string {
  */
 export class ScrcpyVideoParser {
   private readonly maxPacketBytes: number;
+  private readonly protocol: ScrcpyProtocolVersion;
   private state: ParserState = 'dummy';
   private buffer = new Uint8Array(64 * 1024);
   private readOffset = 0;
   private writeOffset = 0;
   private deviceName = '';
+  private codecId = 0;
+  private codecName = '';
   private currentHeader: {
     isConfig: boolean;
     isKeyframe: boolean;
@@ -56,8 +68,9 @@ export class ScrcpyVideoParser {
     packetSize: number;
   } | null = null;
 
-  constructor(options: { maxPacketBytes?: number } = {}) {
+  constructor(options: { maxPacketBytes?: number; protocol?: ScrcpyProtocolVersion } = {}) {
     this.maxPacketBytes = Math.max(1024, options.maxPacketBytes ?? MAX_SCRCPY_PACKET_BYTES);
+    this.protocol = options.protocol ?? 'legacy';
   }
 
   private available(): number {
@@ -131,6 +144,20 @@ export class ScrcpyVideoParser {
       }
 
       if (this.state === 'video_meta') {
+        if (this.protocol === 'v5') {
+          if (this.available() < 4) break;
+          const view = new DataView(this.buffer.buffer, this.buffer.byteOffset + this.readOffset, 4);
+          this.codecId = view.getUint32(0, false);
+          this.codecName = String.fromCharCode(
+            this.buffer[this.readOffset],
+            this.buffer[this.readOffset + 1],
+            this.buffer[this.readOffset + 2],
+            this.buffer[this.readOffset + 3],
+          );
+          this.readOffset += 4;
+          this.state = 'packet_header';
+          continue;
+        }
         if (this.available() < 12) break;
         const view = new DataView(this.buffer.buffer, this.buffer.byteOffset + this.readOffset, 12);
         const codecId = view.getUint32(0, false);
@@ -142,6 +169,8 @@ export class ScrcpyVideoParser {
           this.buffer[this.readOffset + 2],
           this.buffer[this.readOffset + 3],
         );
+        this.codecId = codecId;
+        this.codecName = codecName;
         this.readOffset += 12;
         this.state = 'packet_header';
         events.push({
@@ -161,18 +190,44 @@ export class ScrcpyVideoParser {
         if (this.available() < 12) break;
         const view = new DataView(this.buffer.buffer, this.buffer.byteOffset + this.readOffset, 12);
         const ptsAndFlags = view.getBigUint64(0, false);
+
+        if (this.protocol === 'v5' && (ptsAndFlags & V5_FLAG_SIZE) !== 0n) {
+          const width = view.getUint32(4, false);
+          const height = view.getUint32(8, false);
+          this.readOffset += 12;
+          events.push({
+            type: 'meta',
+            meta: {
+              deviceName: this.deviceName,
+              codecId: this.codecId,
+              codecName: this.codecName,
+              width,
+              height,
+            },
+          });
+          continue;
+        }
+
         const packetSize = view.getUint32(8, false);
         if (packetSize > this.maxPacketBytes) {
           throw new Error(
             `Scrcpy packet size ${packetSize} bytes exceeds max limit of ${this.maxPacketBytes} bytes.`,
           );
         }
-        this.currentHeader = {
-          isConfig: (ptsAndFlags & FLAG_CONFIG) !== 0n,
-          isKeyframe: (ptsAndFlags & FLAG_KEYFRAME) !== 0n,
-          ptsUs: ptsAndFlags & PTS_MASK,
-          packetSize,
-        };
+        this.currentHeader =
+          this.protocol === 'v5'
+            ? {
+                isConfig: (ptsAndFlags & V5_FLAG_CONFIG) !== 0n,
+                isKeyframe: (ptsAndFlags & V5_FLAG_KEYFRAME) !== 0n,
+                ptsUs: ptsAndFlags & V5_PTS_MASK,
+                packetSize,
+              }
+            : {
+                isConfig: (ptsAndFlags & LEGACY_FLAG_CONFIG) !== 0n,
+                isKeyframe: (ptsAndFlags & LEGACY_FLAG_KEYFRAME) !== 0n,
+                ptsUs: ptsAndFlags & LEGACY_PTS_MASK,
+                packetSize,
+              };
         this.readOffset += 12;
         this.state = 'packet_payload';
         continue;

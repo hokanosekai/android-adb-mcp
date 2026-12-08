@@ -211,6 +211,73 @@ describe('scrcpy-protocol', () => {
     expect(events2).toEqual(events1);
   });
 
+  test('ScrcpyVideoParser supports scrcpy v5+ 4-byte codecId, size packets (including rotation), and shifted flags', () => {
+    const sps = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1f]);
+    const idr = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65, 0x88]);
+    const delta = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a]);
+
+    const nameBuf = new Uint8Array(64);
+    nameBuf.set(new TextEncoder().encode('CPH2251'), 0);
+
+    const codecBuf = new Uint8Array(4);
+    new DataView(codecBuf.buffer).setUint32(0, SCRCPY_CODEC_H264, false);
+
+    const makeSizePacket = (w: number, h: number) => {
+      const buf = new Uint8Array(12);
+      const v = new DataView(buf.buffer);
+      v.setUint32(0, 0x80000000, false);
+      v.setUint32(4, w, false);
+      v.setUint32(8, h, false);
+      return buf;
+    };
+
+    const makeV5Frame = (flags: { isConfig?: boolean; isKeyframe?: boolean; ptsUs: bigint }, payload: Uint8Array) => {
+      const hdr = new Uint8Array(12);
+      const v = new DataView(hdr.buffer);
+      let ptsAndFlags = flags.ptsUs;
+      if (flags.isConfig) ptsAndFlags |= 1n << 62n;
+      if (flags.isKeyframe) ptsAndFlags |= 1n << 61n;
+      v.setBigUint64(0, ptsAndFlags, false);
+      v.setUint32(8, payload.byteLength, false);
+      const out = new Uint8Array(12 + payload.byteLength);
+      out.set(hdr, 0);
+      out.set(payload, 12);
+      return out;
+    };
+
+    const parts = [
+      new Uint8Array([0x00]),
+      nameBuf,
+      codecBuf,
+      makeSizePacket(320, 720),
+      makeV5Frame({ isConfig: true, ptsUs: 0n }, sps),
+      makeV5Frame({ isKeyframe: true, ptsUs: 42_000n }, idr),
+      makeSizePacket(720, 320),
+      makeV5Frame({ ptsUs: 75_000n }, delta),
+    ];
+    const total = parts.reduce((sum, p) => sum + p.byteLength, 0);
+    const raw = new Uint8Array(total);
+    let offset = 0;
+    for (const p of parts) {
+      raw.set(p, offset);
+      offset += p.byteLength;
+    }
+
+    const parser = new ScrcpyVideoParser({ protocol: 'v5' });
+    const events = [];
+    for (let i = 0; i < raw.length; i += 7) {
+      events.push(...parser.push(raw.subarray(i, i + 7)));
+    }
+
+    expect(events).toEqual([
+      { type: 'meta', meta: { deviceName: 'CPH2251', codecId: SCRCPY_CODEC_H264, codecName: 'h264', width: 320, height: 720 } },
+      { type: 'packet', packet: { isConfig: true, isKeyframe: false, ptsUs: 0n, payload: sps } },
+      { type: 'packet', packet: { isConfig: false, isKeyframe: true, ptsUs: 42_000n, payload: idr } },
+      { type: 'meta', meta: { deviceName: 'CPH2251', codecId: SCRCPY_CODEC_H264, codecName: 'h264', width: 720, height: 320 } },
+      { type: 'packet', packet: { isConfig: false, isKeyframe: false, ptsUs: 75_000n, payload: delta } },
+    ]);
+  });
+
   test('ScrcpyVideoParser rejects packets larger than configured limit', () => {
     const parser = new ScrcpyVideoParser({ maxPacketBytes: 1024 });
     const raw = buildScrcpyStreamBytes({
