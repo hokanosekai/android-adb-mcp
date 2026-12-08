@@ -462,42 +462,45 @@ export function startScreenStream(
   };
 
   const cleanupScrcpyResources = (): Promise<void> => {
-    if (cleanupPromise) return cleanupPromise;
-    cleanupPromise = (async () => {
-      clearHandshakeTimer();
-      const socket = activeSocket;
-      activeSocket = null;
-      if (socket) {
-        try {
-          socket.destroy();
-        } catch {
-          // Ignore socket destroy errors.
+    const prev = cleanupPromise ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        clearHandshakeTimer();
+        const socket = activeSocket;
+        activeSocket = null;
+        if (socket) {
+          try {
+            socket.destroy();
+          } catch {
+            // Ignore socket destroy errors.
+          }
         }
-      }
 
-      const proc = serverProc;
-      serverProc = null;
-      if (proc) {
-        try {
-          proc.kill('SIGTERM');
-        } catch {
-          // Ignore kill errors.
+        const proc = serverProc;
+        serverProc = null;
+        if (proc) {
+          try {
+            proc.kill('SIGTERM');
+          } catch {
+            // Ignore kill errors.
+          }
         }
-      }
 
-      const port = localPort;
-      localPort = null;
-      if (port !== null) {
-        try {
-          await processRun([adbPath, '-s', options.serial, 'forward', '--remove', `tcp:${port}`], {
-            timeoutMs: 3000,
-          });
-        } catch {
-          // Never throw from forward cleanup.
+        const port = localPort;
+        localPort = null;
+        if (port !== null) {
+          try {
+            await processRun([adbPath, '-s', options.serial, 'forward', '--remove', `tcp:${port}`], {
+              timeoutMs: 3000,
+            });
+          } catch {
+            // Never throw from forward cleanup.
+          }
         }
-      }
-    })();
-    return cleanupPromise;
+      });
+    cleanupPromise = next;
+    return next;
   };
 
   const startFallback = () => {
@@ -551,15 +554,22 @@ export function startScreenStream(
         [adbPath, '-s', options.serial, 'forward', 'tcp:0', `localabstract:scrcpy_${scid}`],
         { timeoutMs: 5000 },
       );
-      if (stopped) return;
 
       const parsedPort = Number.parseInt((forwardResult.stdout ?? '').trim(), 10);
-      if ((forwardResult.exitCode ?? forwardResult.code ?? 1) !== 0 || !Number.isFinite(parsedPort) || parsedPort <= 0 || parsedPort > 65535) {
+      if (
+        (forwardResult.exitCode ?? forwardResult.code ?? 1) === 0 &&
+        Number.isFinite(parsedPort) &&
+        parsedPort > 0 &&
+        parsedPort <= 65535
+      ) {
+        localPort = parsedPort;
+      }
+      if (stopped) return;
+      if (localPort === null) {
         startFallback();
         fallbackStarted = true;
         return;
       }
-      localPort = parsedPort;
 
       let serverExited = false;
       serverProc = spawnBackground([

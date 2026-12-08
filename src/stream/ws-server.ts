@@ -70,6 +70,7 @@ type ScreenEntry = {
   options: { maxSize: number; maxFps: number; forcePng: boolean };
   subscribers: Set<ServerWebSocket<ClientData>>;
   handle: ScreenStreamHandle | null;
+  stopping: Promise<void> | null;
   paused: boolean;
   generation: number;
   cachedMeta: ScreenMeta | null;
@@ -283,13 +284,27 @@ export function createAdbWsServer(deps: AdbWsServerDeps = {}): AdbWsServer {
 
   const stopScreenProducer = async (entry: ScreenEntry) => {
     entry.generation += 1;
+    const prevStopping = entry.stopping;
     const handle = entry.handle;
     entry.handle = null;
     entry.cachedMeta = null;
     entry.cachedConfigFrame = null;
     entry.cachedPngFrame = null;
-    if (handle) {
-      await handle.stop().catch(() => {});
+    const stopTask = (async () => {
+      if (prevStopping) {
+        await prevStopping.catch(() => {});
+      }
+      if (handle) {
+        await handle.stop().catch(() => {});
+      }
+    })();
+    entry.stopping = stopTask;
+    try {
+      await stopTask;
+    } finally {
+      if (entry.stopping === stopTask) {
+        entry.stopping = null;
+      }
     }
   };
 
@@ -358,6 +373,7 @@ export function createAdbWsServer(deps: AdbWsServerDeps = {}): AdbWsServer {
         options: { maxSize, maxFps, forcePng },
         subscribers: new Set(),
         handle: null,
+        stopping: null,
         paused: pausedRecordingSerials.has(serial),
         generation: 0,
         cachedMeta: null,
@@ -367,23 +383,31 @@ export function createAdbWsServer(deps: AdbWsServerDeps = {}): AdbWsServer {
       screenStreams.set(serial, entry);
     } else if (entry.options.forcePng !== forcePng && !entry.paused) {
       entry.options = { maxSize, maxFps, forcePng };
+      entry.subscribers.add(ws);
       const targetEntry = entry;
       void stopScreenProducer(targetEntry).then(() => {
         if (
           !closed &&
           screenStreams.get(serial) === targetEntry &&
           targetEntry.subscribers.size > 0 &&
-          !targetEntry.paused
+          !targetEntry.paused &&
+          !targetEntry.handle &&
+          !targetEntry.stopping
         ) {
           startScreenProducer(targetEntry);
         }
       });
+      return;
     }
 
     entry.subscribers.add(ws);
 
     if (entry.paused) {
       sendJson(ws, { type: 'screen_paused', serial, reason: 'recording' });
+      return;
+    }
+
+    if (entry.stopping) {
       return;
     }
 
