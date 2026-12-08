@@ -27,7 +27,7 @@ import {
   type LogLevel,
 } from '../core/diagnostics.ts';
 import { FOCUS_ARGV, FOCUS_TIMEOUT_MS, focusedPackage } from '../core/focus.ts';
-import { interactionToolSchemas, runInteraction } from '../core/interactions.ts';
+import { encodeAdbInputText, interactionToolSchemas, runInteraction } from '../core/interactions.ts';
 import {
   createLogcatFollowController,
   filterspecTags,
@@ -131,6 +131,17 @@ const PANEL_KEY_CODES: Readonly<Record<string, number>> = {
   POWER: 26,
   VOLUME_UP: 24,
   VOLUME_DOWN: 25,
+  DEL: 67,
+  FORWARD_DEL: 112,
+  ENTER: 66,
+  TAB: 61,
+  ESCAPE: 111,
+  DPAD_UP: 19,
+  DPAD_DOWN: 20,
+  DPAD_LEFT: 21,
+  DPAD_RIGHT: 22,
+  MOVE_HOME: 122,
+  MOVE_END: 123,
 };
 const VALID_LOG_LEVELS = new Set<LogLevel>(['V', 'D', 'I', 'W', 'E', 'F']);
 const PRIORITY_RANK: Record<LogLevel, number> = { V: 0, D: 1, I: 2, W: 3, E: 4, F: 5 };
@@ -305,6 +316,7 @@ const appToolSchemas: McpToolDefinition[] = [
             'tap',
             'swipe',
             'key',
+            'text',
             'screenshot',
             'clear_logcat',
             'record_start',
@@ -322,7 +334,8 @@ const appToolSchemas: McpToolDefinition[] = [
         x2: { type: 'number', description: 'Swipe end X coordinate in device pixels.' },
         y2: { type: 'number', description: 'Swipe end Y coordinate in device pixels.' },
         durationMs: { type: 'number', description: 'Swipe duration in ms (1-10000).' },
-        key: { type: 'string', description: 'Key name (e.g. BACK, HOME, APP_SWITCH, POWER).' },
+        key: { type: 'string', description: 'Key name (e.g. BACK, HOME, APP_SWITCH, POWER, DEL, ENTER).' },
+        text: { type: 'string', description: 'Text to type into the focused field on the device (1-500 chars).' },
         screen: { type: 'object', additionalProperties: true, description: 'Parameters for set_screen.' },
         connectivity: { type: 'object', additionalProperties: true, description: 'Parameters for set_connectivity.' },
       },
@@ -1361,6 +1374,28 @@ export function createAdbToolRegistry(deps: AdbToolRegistryDeps) {
           };
         }
         return { ok: true, action, serial, key: rawKey };
+      }
+
+      if (action === 'text') {
+        const rawText = typeof input.text === 'string' ? input.text : '';
+        if (rawText.length < 1 || rawText.length > 500) {
+          throw new Error('text must be between 1 and 500 characters.');
+        }
+        const quoted = encodeAdbInputText(rawText);
+        if (!quoted) {
+          return { ok: true, action, serial, skipped: true };
+        }
+        const res = await runDiag(['shell', 'input', 'text', quoted], serial);
+        if (!res.ok) {
+          return {
+            ok: false,
+            tool: 'app_device_action',
+            action,
+            serial,
+            message: redact(res.stderr || res.error || 'Text input failed.'),
+          };
+        }
+        return { ok: true, action, serial, length: rawText.length };
       }
 
       if (action === 'screenshot') {

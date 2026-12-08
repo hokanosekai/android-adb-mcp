@@ -25,6 +25,17 @@ export function transliterate(text: string): string {
   return text.replace(/[œŒæÆß’‘“”…–—€]/g, (char) => LIGATURES[char] ?? char).normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 }
 
+/**
+ * Transliterates and shell-quotes free-form text for `adb shell input text`.
+ * Returns `null` when no printable ASCII characters remain after transliteration.
+ */
+export function encodeAdbInputText(raw: string): string | null {
+  const ascii = transliterate(raw).replace(/[^\x20-\x7e]/g, '');
+  if (!ascii) return null;
+  const encoded = ascii.replaceAll('%', '%25').replaceAll(' ', '%s');
+  return shellQuote(encoded);
+}
+
 type InteractionArgs = DiagnosticArgs & { x?: number; y?: number; text?: string; path?: string; scale?: number; transliterate?: boolean; allowSystemUi?: boolean };
 type Result = { tool: string; ok: boolean; message: string; serial?: string; package?: string; path?: string; previewPath?: string; bytes?: number; stdout?: string; stderr?: string; complete?: boolean; focused?: string };
 

@@ -103,6 +103,7 @@ export class ScreenView {
   private recordingBannerEl!: HTMLElement;
   private transportBadgeEl!: HTMLElement;
   private fpsBadgeEl!: HTMLElement;
+  private keyboardBadgeEl!: HTMLElement;
   private treeToggleBtnEl!: HTMLButtonElement;
   private commentToggleBtnEl!: HTMLButtonElement;
   private refreshTreeBtnEl!: HTMLButtonElement;
@@ -119,6 +120,8 @@ export class ScreenView {
   private drag: DragState | null = null;
   private frameTimestamps: number[] = [];
   private resizeObserver: ResizeObserver | null = null;
+  private pendingTextBuffer = '';
+  private pendingTextTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     root: HTMLElement,
@@ -299,6 +302,7 @@ export class ScreenView {
    * Resets decoder resources when leaving the Screen tab.
    */
   deactivate(): void {
+    this.flushPendingText();
     this.decoder.reset();
     this.hasPaintedFrame = false;
     this.frameTimestamps = [];
@@ -309,6 +313,7 @@ export class ScreenView {
    * Disposes observers and decoder instances on teardown.
    */
   dispose(): void {
+    this.clearPendingText();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.decoder.dispose();
@@ -331,7 +336,11 @@ export class ScreenView {
     this.fpsBadgeEl = document.createElement('span');
     this.fpsBadgeEl.className = 'badge badge-muted mono';
     this.fpsBadgeEl.textContent = '-- fps';
-    statusGroup.append(this.transportBadgeEl, this.fpsBadgeEl);
+    this.keyboardBadgeEl = document.createElement('span');
+    this.keyboardBadgeEl.className = 'badge badge-accent';
+    this.keyboardBadgeEl.textContent = 'Keyboard active';
+    this.keyboardBadgeEl.hidden = true;
+    statusGroup.append(this.transportBadgeEl, this.fpsBadgeEl, this.keyboardBadgeEl);
 
     const toolGroup = document.createElement('div');
     toolGroup.className = 'toolbar-group';
@@ -389,10 +398,21 @@ export class ScreenView {
 
     this.canvasEl = document.createElement('canvas');
     this.canvasEl.className = 'screen-canvas';
+    this.canvasEl.tabIndex = 0;
+    this.canvasEl.setAttribute('aria-label', 'Live Android screen (click to interact and type with keyboard)');
     this.canvasEl.addEventListener('pointerdown', (e) => this.onPointerDown(e));
     this.canvasEl.addEventListener('pointerup', (e) => this.onPointerUp(e));
     this.canvasEl.addEventListener('pointercancel', () => {
       this.drag = null;
+    });
+    this.canvasEl.addEventListener('keydown', (e) => this.onCanvasKeyDown(e));
+    this.canvasEl.addEventListener('paste', (e) => this.onCanvasPaste(e));
+    this.canvasEl.addEventListener('focus', () => {
+      this.updateKeyboardBadge();
+    });
+    this.canvasEl.addEventListener('blur', () => {
+      this.flushPendingText();
+      this.updateKeyboardBadge();
     });
 
     this.overlaySvgEl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -738,6 +758,7 @@ export class ScreenView {
     const dist = Math.hypot(e.clientX - drag.startClientX, e.clientY - drag.startClientY);
 
     if (dist <= 12) {
+      this.focusCanvasForKeyboard();
       this.spawnRipple(e.clientX, e.clientY);
       void this.dispatchTap(drag.startPoint.x, drag.startPoint.y);
       return;
@@ -830,6 +851,7 @@ export class ScreenView {
       this.showStatus('Select a device first.', true);
       return;
     }
+    this.flushPendingText();
     const sent = this.callbacks.sendWsInput({
       type: 'input',
       serial: this.serial,
@@ -844,6 +866,128 @@ export class ScreenView {
       });
       if (res.ok === false) {
         this.showStatus(String(res.message ?? res.error ?? `Key ${key} failed.`), true);
+      }
+    }
+  }
+
+  private async dispatchText(text: string): Promise<void> {
+    if (!this.serial || !text) return;
+    const sent = this.callbacks.sendWsInput({
+      type: 'input',
+      serial: this.serial,
+      action: 'text',
+      text,
+    });
+    if (!sent) {
+      const res = await this.callbacks.callServerTool('app_device_action', {
+        action: 'text',
+        serial: this.serial,
+        text,
+      });
+      if (res.ok === false) {
+        this.showStatus(String(res.message ?? res.error ?? 'Text input failed.'), true);
+      }
+    }
+  }
+
+  private focusCanvasForKeyboard(): void {
+    if (this.commentMode || !this.popoverEl.hidden) return;
+    try {
+      this.canvasEl.focus({ preventScroll: true });
+    } catch {
+      this.canvasEl.focus();
+    }
+    this.updateKeyboardBadge();
+  }
+
+  private updateKeyboardBadge(): void {
+    if (!this.keyboardBadgeEl) return;
+    const focused =
+      document.activeElement === this.canvasEl &&
+      Boolean(this.serial) &&
+      !this.commentMode &&
+      this.popoverEl.hidden;
+    this.keyboardBadgeEl.hidden = !focused;
+  }
+
+  private clearPendingText(): void {
+    if (this.pendingTextTimer) {
+      clearTimeout(this.pendingTextTimer);
+      this.pendingTextTimer = null;
+    }
+    this.pendingTextBuffer = '';
+  }
+
+  private flushPendingText(): void {
+    if (this.pendingTextTimer) {
+      clearTimeout(this.pendingTextTimer);
+      this.pendingTextTimer = null;
+    }
+    const text = this.pendingTextBuffer;
+    this.pendingTextBuffer = '';
+    if (text && this.serial) {
+      void this.dispatchText(text);
+    }
+  }
+
+  private onCanvasKeyDown(e: KeyboardEvent): void {
+    if (!this.serial || this.commentMode || !this.popoverEl.hidden) return;
+    if (e.isComposing || e.key === 'Dead' || e.key === 'Process') return;
+
+    // Allow browser clipboard paste shortcut (handled in onCanvasPaste).
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'v') {
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+    const specialKeys: Record<string, string> = {
+      Backspace: 'DEL',
+      Delete: 'FORWARD_DEL',
+      Enter: 'ENTER',
+      Tab: 'TAB',
+      Escape: 'BACK',
+      ArrowUp: 'DPAD_UP',
+      ArrowDown: 'DPAD_DOWN',
+      ArrowLeft: 'DPAD_LEFT',
+      ArrowRight: 'DPAD_RIGHT',
+      Home: 'MOVE_HOME',
+      End: 'MOVE_END',
+    };
+
+    const mappedKey = specialKeys[e.key];
+    if (mappedKey) {
+      e.preventDefault();
+      void this.sendKey(mappedKey);
+      return;
+    }
+
+    if (e.key.length === 1) {
+      e.preventDefault();
+      this.pendingTextBuffer += e.key;
+      if (this.pendingTextBuffer.length >= 64) {
+        this.flushPendingText();
+        return;
+      }
+      if (this.pendingTextTimer) {
+        clearTimeout(this.pendingTextTimer);
+      }
+      this.pendingTextTimer = setTimeout(() => {
+        this.flushPendingText();
+      }, 60);
+    }
+  }
+
+  private onCanvasPaste(e: ClipboardEvent): void {
+    if (!this.serial || this.commentMode || !this.popoverEl.hidden) return;
+    const raw = e.clipboardData?.getData('text') ?? '';
+    if (!raw) return;
+    e.preventDefault();
+    this.flushPendingText();
+    const cleaned = raw.replace(/\r?\n/g, ' ');
+    for (let i = 0; i < cleaned.length; i += 400) {
+      const chunk = cleaned.slice(i, i + 400);
+      if (chunk) {
+        void this.dispatchText(chunk);
       }
     }
   }
@@ -863,9 +1007,13 @@ export class ScreenView {
 
   private async toggleCommentMode(): Promise<void> {
     this.commentMode = !this.commentMode;
+    if (this.commentMode) {
+      this.flushPendingText();
+    }
     this.commentToggleBtnEl.classList.toggle('is-active', this.commentMode);
     this.stageEl.classList.toggle('is-comment-mode', this.commentMode);
     this.refreshTreeBtnEl.hidden = !(this.overlayEnabled || this.commentMode);
+    this.updateKeyboardBadge();
 
     if (!this.commentMode) {
       this.hoveredNode = null;
@@ -950,6 +1098,7 @@ export class ScreenView {
             ev.stopPropagation();
             const cx = Math.floor((node.left + node.right) / 2);
             const cy = Math.floor((node.top + node.bottom) / 2);
+            this.focusCanvasForKeyboard();
             this.spawnRipple(ev.clientX, ev.clientY);
             void this.dispatchTap(cx, cy);
           });

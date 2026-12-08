@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { runInteraction } from '../src/core/interactions.ts';
+import { encodeAdbInputText, runInteraction } from '../src/core/interactions.ts';
 import { CANCEL, YES } from '../src/core/approval.ts';
 
 const focused = { ok: true, stdout: 'mCurrentFocus=Window{a u0 com.example.app/.MainActivity}', stderr: '', exitCode: 0 };
@@ -135,5 +135,10 @@ describe('Android app interactions', () => {
     expect(question.includes('run-as com.example.app cat files/config.txt')).toBe(true);
     expect(result.ok).toBe(true);
     expect(JSON.stringify(result).includes('ghp_abcdefghijklmnopqrstuvwxyz')).toBe(false);
+  });
+
+  test('encodeAdbInputText transliterates accents, escapes spaces and %, quotes single quotes, and returns null for empty ASCII', () => {
+    expect(encodeAdbInputText("Été à 100% d'œuvre")).toBe("'Ete%sa%s100%25%sd'\\''oeuvre'");
+    expect(encodeAdbInputText('🔥🚀')).toBeNull();
   });
 });

@@ -8,6 +8,7 @@ import {
   RootsListChangedNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { runAdbDiagnostic, setAdbDefaults, type ProcessRun } from './core/adb.ts';
+import { encodeAdbInputText } from './core/interactions.ts';
 import { KEY_CODES } from './core/ui-actions.ts';
 import { createResourceRegistry } from './mcp/resources.ts';
 import {
@@ -42,6 +43,17 @@ const PANEL_KEY_CODES: Readonly<Record<string, number>> = {
   POWER: 26,
   VOLUME_UP: 24,
   VOLUME_DOWN: 25,
+  DEL: 67,
+  FORWARD_DEL: 112,
+  ENTER: 66,
+  TAB: 61,
+  ESCAPE: 111,
+  DPAD_UP: 19,
+  DPAD_DOWN: 20,
+  DPAD_LEFT: 21,
+  DPAD_RIGHT: 22,
+  MOVE_HOME: 122,
+  MOVE_END: 123,
 };
 
 export type AdbMcpServerOptions = {
@@ -88,7 +100,9 @@ export function createAdbMcpServer(options: AdbMcpServerOptions = {}): AdbMcpSer
   const workspaceResolver =
     options.workspaceResolver ?? new WorkspaceResolver({ cliWorkspace: config.workspace });
 
-  const handleWsInput = async (msg: WsInputMessage): Promise<void> => {
+  const inputQueues = new Map<string, Promise<void>>();
+
+  const executeWsInput = async (msg: WsInputMessage): Promise<void> => {
     if (options.wsDeps?.onInput) {
       await options.wsDeps.onInput(msg);
       return;
@@ -117,12 +131,33 @@ export function createAdbMcpServer(options: AdbMcpServerOptions = {}): AdbMcpSer
       );
       return;
     }
+    if (msg.action === 'text') {
+      const quoted = encodeAdbInputText(msg.text);
+      if (!quoted) return;
+      await runAdbDiagnostic(['shell', 'input', 'text', quoted], msg.serial, {
+        adbPath: config.adbPath,
+        processRun,
+      });
+      return;
+    }
     const code = PANEL_KEY_CODES[msg.key];
     const keyArg = code !== undefined ? String(code) : `KEYCODE_${msg.key}`;
     await runAdbDiagnostic(['shell', 'input', 'keyevent', keyArg], msg.serial, {
       adbPath: config.adbPath,
       processRun,
     });
+  };
+
+  const handleWsInput = (msg: WsInputMessage): Promise<void> => {
+    const prev = inputQueues.get(msg.serial) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(() => executeWsInput(msg));
+    inputQueues.set(msg.serial, next);
+    void next.finally(() => {
+      if (inputQueues.get(msg.serial) === next) {
+        inputQueues.delete(msg.serial);
+      }
+    });
+    return next;
   };
 
   // Bind WS server BEFORE creating/connecting the MCP server so CSP connectDomains is immediately known.

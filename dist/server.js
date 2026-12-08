@@ -13674,6 +13674,107 @@ async function getUiTree(serial, packageName, outputMaxChars = 8000, run = async
 `).length, filtered: kept.length };
 }
 
+// src/core/interactions.ts
+var allowSystemUi = { allowSystemUi: { type: "boolean", description: "Also allow a system window opened by the app (file picker, permission dialog). Requires confirmation every time." } };
+var interactionToolSchemas = [
+  { name: "adb_capture_screen", description: "Capture the foreground target app screen to a local PNG file, plus a scaled-down preview (scale, 0.4 by default) when ImageMagick is installed. Read the returned path with Read to view the image.", inputSchema: { type: "object", properties: { serial: { type: "string", description: "Target ADB serial." }, package: { type: "string", description: "Expected foreground applicationId." }, scale: { type: "number", description: "Preview scale factor, 0.1 to 1 (1 = no scaled preview)." }, ...allowSystemUi }, additionalProperties: false } },
+  { name: "adb_tap", description: "Call only when explicitly requested by the user. Tap at the given screen coordinates only if the target package is in the foreground; asks for confirmation (session approval supported). Prefer adb_tap_element when the node has text or an id.", inputSchema: { type: "object", properties: { serial: { type: "string", description: "Target ADB serial." }, package: { type: "string", description: "Expected foreground applicationId." }, x: { type: "number", description: "Horizontal coordinate in pixels." }, y: { type: "number", description: "Vertical coordinate in pixels." }, ...allowSystemUi }, required: ["x", "y"], additionalProperties: false } },
+  { name: "adb_input_text", description: "Call only when explicitly requested by the user. Type text into the focused field of the foreground target app; asks for confirmation (session approval supported). Printable ASCII only, or set transliterate=true to convert accents.", inputSchema: { type: "object", properties: { serial: { type: "string", description: "Target ADB serial." }, package: { type: "string", description: "Installed applicationId." }, text: { type: "string", description: "Text to type (max 500 characters)." }, transliterate: { type: "boolean", description: "Convert accented letters to ASCII (\xE9\u2192e, \u0153\u2192oe) instead of rejecting." }, ...allowSystemUi }, required: ["text"], additionalProperties: false } },
+  { name: "adb_read_app_file", description: "Read a private text file via run-as under files/, cache/, databases/, or shared_prefs/; asks for confirmation before reading. For a binary file or SQLite database, use adb_pull_app_file.", inputSchema: { type: "object", properties: { serial: { type: "string", description: "Target ADB serial." }, package: { type: "string", description: "Installed applicationId." }, path: { type: "string", description: "Relative path under files/, cache/, databases/, or shared_prefs/." } }, required: ["path"], additionalProperties: false } }
+];
+function shellQuote(value) {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+var LIGATURES = { "\u0153": "oe", "\u0152": "OE", "\xE6": "ae", "\xC6": "AE", "\xDF": "ss", "\u2019": "'", "\u2018": "'", "\u201C": '"', "\u201D": '"', "\u2026": "...", "\u2013": "-", "\u2014": "-", "\u20AC": "EUR" };
+function transliterate(text) {
+  return text.replace(/[\u0153\u0152\u00E6\u00C6\u00DF\u2019\u2018\u201C\u201D\u2026\u2013\u2014\u20AC]/g, (char) => LIGATURES[char] ?? char).normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+}
+function encodeAdbInputText(raw) {
+  const ascii = transliterate(raw).replace(/[^\x20-\x7e]/g, "");
+  if (!ascii)
+    return null;
+  const encoded = ascii.replaceAll("%", "%25").replaceAll(" ", "%s");
+  return shellQuote(encoded);
+}
+async function runInteraction(name, args, serial, selectedPackage, deps) {
+  const packageName = requirePackage(args, selectedPackage);
+  const failure = (message) => ({ tool: name, ok: false, serial, package: packageName, message });
+  const focusRun = deps.focusRun ?? deps.run;
+  const foreground = () => checkForeground(packageName, (argv) => focusRun(argv, serial), args.allowSystemUi === true);
+  if (name === "adb_capture_screen") {
+    const screen = await foreground();
+    if (!screen.ok)
+      return failure(screen.message.replace("action refused", "capture refused"));
+    const scale = typeof args.scale === "number" && Number.isFinite(args.scale) ? Math.min(1, Math.max(0.1, args.scale)) : 0.4;
+    const percent = String(Math.round(scale * 100));
+    const script = 'umask 077; dir=${TMPDIR:-/tmp}; case "$dir" in /*) ;; *) dir=/tmp ;; esac; dir=$(mktemp -d "$dir/android-adb-XXXXXX") || exit 1; path="$dir/screen.png"; "$1" -s "$2" exec-out screencap -p > "$path" || { rm -rf -- "$dir"; exit 1; }; bytes=$(wc -c < "$path") || { rm -rf -- "$dir"; exit 1; }; if [ "$bytes" -gt 8388608 ]; then rm -rf -- "$dir"; exit 2; fi; preview=""; if [ "$3" != "100" ]; then if command -v magick >/dev/null 2>&1; then magick "$path" -resize "$3%" "$dir/screen-small.png" 2>/dev/null && preview="$dir/screen-small.png"; elif command -v convert >/dev/null 2>&1; then convert "$path" -resize "$3%" "$dir/screen-small.png" 2>/dev/null && preview="$dir/screen-small.png"; fi; fi; printf "%s\\n%s\\n%s\\n" "$path" "$bytes" "$preview"';
+    const argv = ["sh", "-c", script, "android-adb-capture", deps.adbPath ?? "adb", serial, percent];
+    const output = await deps.processRun(argv, { timeoutMs: 15000 });
+    if ((output.exitCode ?? output.code) !== 0 || output.isStdoutTruncated)
+      return failure("Screen capture failed or output was truncated.");
+    const [path, bytesValue, preview] = (output.stdout ?? "").split(/\r?\n/);
+    const bytes = Number(bytesValue);
+    if (!path || !path.startsWith("/") || !Number.isSafeInteger(bytes) || bytes < 8 || bytes > 8 * 1024 * 1024)
+      return failure("PNG capture missing, invalid, or larger than 8 MiB.");
+    const previewPath = preview && preview.startsWith("/") ? preview : undefined;
+    return { tool: name, ok: true, serial, package: packageName, message: previewPath ? `PNG capture saved; read ${previewPath} (scaled to ${percent}%) or the full file with Read.` : "PNG capture saved locally; read the file with Read to view it.", path, bytes, ...previewPath ? { previewPath } : {}, focused: screen.focused, complete: true };
+  }
+  if (name === "adb_tap") {
+    const { x, y } = args;
+    if (!Number.isSafeInteger(x) || !Number.isSafeInteger(y) || x < 0 || x > 16384 || y < 0 || y > 16384)
+      return failure("x and y must be integers between 0 and 16384.");
+    const screen = await foreground();
+    if (!screen.ok)
+      return failure(screen.message.replace("action refused", "tap refused"));
+    const command = `adb -s ${serial} shell input tap ${x} ${y}`;
+    if (!await confirmAction(deps.ask, deps.approval, { command, serial, packageName, allowSession: !screen.viaSystemUi, details: screen.viaSystemUi ? [`System window: ${screen.focused}`] : [], question: "Confirm this tap?" }))
+      return failure("Action cancelled or confirmation unavailable.");
+    const recheck = await foreground();
+    if (!recheck.ok || recheck.focused !== screen.focused)
+      return failure("Focus changed after confirmation; tap refused.");
+    const result = await deps.run(["shell", "input", "tap", String(x), String(y)], serial);
+    return result.ok ? { tool: name, ok: true, serial, package: packageName, message: `Tap performed at (${x}, ${y}).` } : failure(`Tap failed: ${redact(result.stderr || result.error || "ADB error").slice(0, 500)}`);
+  }
+  if (name === "adb_input_text") {
+    let text = args.text;
+    if (typeof text !== "string" || text.length < 1 || text.length > 500)
+      return failure("Text must be between 1 and 500 characters.");
+    if (args.transliterate === true)
+      text = transliterate(text);
+    if (!/^[\x20-\x7e]+$/.test(text))
+      return failure("Text must be printable ASCII (Android input text does not support accents): pass transliterate=true to convert \xE9\u2192e, \u0153\u2192oe.");
+    const screen = await foreground();
+    if (!screen.ok)
+      return failure(screen.message.replace("action refused", "input refused"));
+    const encoded = text.replaceAll("%", "%25").replaceAll(" ", "%s");
+    const command = `adb -s ${serial} shell input text ${shellQuote(encoded)}`;
+    if (!await confirmAction(deps.ask, deps.approval, { command, serial, packageName, allowSession: !screen.viaSystemUi, details: [`Text: ${JSON.stringify(text)}`], question: "Confirm this text input?" }))
+      return failure("Action cancelled or confirmation unavailable.");
+    const recheck = await foreground();
+    if (!recheck.ok || recheck.focused !== screen.focused)
+      return failure("Focus changed after confirmation; input refused.");
+    const result = await deps.run(["shell", "input", "text", shellQuote(encoded)], serial);
+    return result.ok ? { tool: name, ok: true, serial, package: packageName, message: "Text entered." } : failure(`Text input failed: ${redact(result.stderr || result.error || "ADB error").slice(0, 500)}`);
+  }
+  if (name === "adb_read_app_file") {
+    const path = args.path;
+    if (typeof path !== "string" || path.length > 240 || path.startsWith("/") || path.includes("..") || !/^(?:files|cache|databases|shared_prefs)\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/.test(path))
+      return failure("Path must stay under files/, cache/, databases/, or shared_prefs/ without traversal.");
+    const command = `adb -s ${serial} shell run-as ${packageName} cat ${path}`;
+    if (!await confirmAction(deps.ask, undefined, { command, serial, packageName, allowSession: false, question: "Confirm reading this private file?" }))
+      return failure("Read cancelled or confirmation unavailable.");
+    const result = await deps.run(["shell", "run-as", packageName, "cat", shellQuote(path)], serial);
+    if (!result.ok)
+      return failure(`run-as failed: ${redact(result.stderr || result.error || "ADB error").slice(0, 500)}`);
+    if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(result.stdout))
+      return failure("File appears to be binary; use adb_pull_app_file and inspect with a local tool (sqlite3, Read).");
+    const limit = Math.max(1, deps.outputMaxChars ?? 8000);
+    const clean = redact(result.stdout);
+    return { tool: name, ok: true, serial, package: packageName, message: "File read via run-as.", stdout: clean.slice(0, limit), complete: clean.length <= limit && !result.isStdoutTruncated };
+  }
+  return failure(`Unknown tool: ${name}`);
+}
+
 // src/core/waits.ts
 var pendingWaits = new Map;
 var MAX_PENDING = 64;
@@ -14075,14 +14176,14 @@ var appFileToolSchemas = [
     inputSchema: { type: "object", properties: { ...targetProps2 }, additionalProperties: false }
   }
 ];
-function shellQuote(value) {
+function shellQuote2(value) {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 function validAppPath(path) {
   return typeof path === "string" && path.length <= 240 && !path.includes("..") && APP_PATH_PATTERN.test(path);
 }
 async function remoteSize(path, serial, packageName, run) {
-  const result = await run(["shell", "run-as", packageName, "stat", "-c", "%s", shellQuote(path)], serial);
+  const result = await run(["shell", "run-as", packageName, "stat", "-c", "%s", shellQuote2(path)], serial);
   if (!result.ok)
     return null;
   const size = Number(result.stdout.trim().split(/\s+/)[0]);
@@ -14128,7 +14229,7 @@ async function runAppFileTool(name, args, serial, selectedPackage, deps) {
     const dir = typeof args.dir === "string" && args.dir.length ? args.dir.replace(/\/+$/, "") : "files";
     if (!validAppPath(dir))
       return failure("Directory must stay under files/, cache/, databases/, shared_prefs/, no_backup/, or code_cache/.");
-    const result = await deps.run(["shell", "run-as", packageName, "ls", "-la", shellQuote(dir)], serial);
+    const result = await deps.run(["shell", "run-as", packageName, "ls", "-la", shellQuote2(dir)], serial);
     if (!result.ok)
       return failure(`run-as ls failed: ${redact(result.stderr || result.error || "ADB error").slice(0, 500)}`);
     const listing = redact(result.stdout);
@@ -14733,100 +14834,6 @@ async function restoreAllDeviceState(run, store) {
   }
   await writeRestore(store, {});
   return done;
-}
-
-// src/core/interactions.ts
-var allowSystemUi = { allowSystemUi: { type: "boolean", description: "Also allow a system window opened by the app (file picker, permission dialog). Requires confirmation every time." } };
-var interactionToolSchemas = [
-  { name: "adb_capture_screen", description: "Capture the foreground target app screen to a local PNG file, plus a scaled-down preview (scale, 0.4 by default) when ImageMagick is installed. Read the returned path with Read to view the image.", inputSchema: { type: "object", properties: { serial: { type: "string", description: "Target ADB serial." }, package: { type: "string", description: "Expected foreground applicationId." }, scale: { type: "number", description: "Preview scale factor, 0.1 to 1 (1 = no scaled preview)." }, ...allowSystemUi }, additionalProperties: false } },
-  { name: "adb_tap", description: "Call only when explicitly requested by the user. Tap at the given screen coordinates only if the target package is in the foreground; asks for confirmation (session approval supported). Prefer adb_tap_element when the node has text or an id.", inputSchema: { type: "object", properties: { serial: { type: "string", description: "Target ADB serial." }, package: { type: "string", description: "Expected foreground applicationId." }, x: { type: "number", description: "Horizontal coordinate in pixels." }, y: { type: "number", description: "Vertical coordinate in pixels." }, ...allowSystemUi }, required: ["x", "y"], additionalProperties: false } },
-  { name: "adb_input_text", description: "Call only when explicitly requested by the user. Type text into the focused field of the foreground target app; asks for confirmation (session approval supported). Printable ASCII only, or set transliterate=true to convert accents.", inputSchema: { type: "object", properties: { serial: { type: "string", description: "Target ADB serial." }, package: { type: "string", description: "Installed applicationId." }, text: { type: "string", description: "Text to type (max 500 characters)." }, transliterate: { type: "boolean", description: "Convert accented letters to ASCII (\xE9\u2192e, \u0153\u2192oe) instead of rejecting." }, ...allowSystemUi }, required: ["text"], additionalProperties: false } },
-  { name: "adb_read_app_file", description: "Read a private text file via run-as under files/, cache/, databases/, or shared_prefs/; asks for confirmation before reading. For a binary file or SQLite database, use adb_pull_app_file.", inputSchema: { type: "object", properties: { serial: { type: "string", description: "Target ADB serial." }, package: { type: "string", description: "Installed applicationId." }, path: { type: "string", description: "Relative path under files/, cache/, databases/, or shared_prefs/." } }, required: ["path"], additionalProperties: false } }
-];
-function shellQuote2(value) {
-  return `'${value.replaceAll("'", "'\\''")}'`;
-}
-var LIGATURES = { "\u0153": "oe", "\u0152": "OE", "\xE6": "ae", "\xC6": "AE", "\xDF": "ss", "\u2019": "'", "\u2018": "'", "\u201C": '"', "\u201D": '"', "\u2026": "...", "\u2013": "-", "\u2014": "-", "\u20AC": "EUR" };
-function transliterate(text) {
-  return text.replace(/[\u0153\u0152\u00E6\u00C6\u00DF\u2019\u2018\u201C\u201D\u2026\u2013\u2014\u20AC]/g, (char) => LIGATURES[char] ?? char).normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-}
-async function runInteraction(name, args, serial, selectedPackage, deps) {
-  const packageName = requirePackage(args, selectedPackage);
-  const failure = (message) => ({ tool: name, ok: false, serial, package: packageName, message });
-  const focusRun = deps.focusRun ?? deps.run;
-  const foreground = () => checkForeground(packageName, (argv) => focusRun(argv, serial), args.allowSystemUi === true);
-  if (name === "adb_capture_screen") {
-    const screen = await foreground();
-    if (!screen.ok)
-      return failure(screen.message.replace("action refused", "capture refused"));
-    const scale = typeof args.scale === "number" && Number.isFinite(args.scale) ? Math.min(1, Math.max(0.1, args.scale)) : 0.4;
-    const percent = String(Math.round(scale * 100));
-    const script = 'umask 077; dir=${TMPDIR:-/tmp}; case "$dir" in /*) ;; *) dir=/tmp ;; esac; dir=$(mktemp -d "$dir/android-adb-XXXXXX") || exit 1; path="$dir/screen.png"; "$1" -s "$2" exec-out screencap -p > "$path" || { rm -rf -- "$dir"; exit 1; }; bytes=$(wc -c < "$path") || { rm -rf -- "$dir"; exit 1; }; if [ "$bytes" -gt 8388608 ]; then rm -rf -- "$dir"; exit 2; fi; preview=""; if [ "$3" != "100" ]; then if command -v magick >/dev/null 2>&1; then magick "$path" -resize "$3%" "$dir/screen-small.png" 2>/dev/null && preview="$dir/screen-small.png"; elif command -v convert >/dev/null 2>&1; then convert "$path" -resize "$3%" "$dir/screen-small.png" 2>/dev/null && preview="$dir/screen-small.png"; fi; fi; printf "%s\\n%s\\n%s\\n" "$path" "$bytes" "$preview"';
-    const argv = ["sh", "-c", script, "android-adb-capture", deps.adbPath ?? "adb", serial, percent];
-    const output = await deps.processRun(argv, { timeoutMs: 15000 });
-    if ((output.exitCode ?? output.code) !== 0 || output.isStdoutTruncated)
-      return failure("Screen capture failed or output was truncated.");
-    const [path, bytesValue, preview] = (output.stdout ?? "").split(/\r?\n/);
-    const bytes = Number(bytesValue);
-    if (!path || !path.startsWith("/") || !Number.isSafeInteger(bytes) || bytes < 8 || bytes > 8 * 1024 * 1024)
-      return failure("PNG capture missing, invalid, or larger than 8 MiB.");
-    const previewPath = preview && preview.startsWith("/") ? preview : undefined;
-    return { tool: name, ok: true, serial, package: packageName, message: previewPath ? `PNG capture saved; read ${previewPath} (scaled to ${percent}%) or the full file with Read.` : "PNG capture saved locally; read the file with Read to view it.", path, bytes, ...previewPath ? { previewPath } : {}, focused: screen.focused, complete: true };
-  }
-  if (name === "adb_tap") {
-    const { x, y } = args;
-    if (!Number.isSafeInteger(x) || !Number.isSafeInteger(y) || x < 0 || x > 16384 || y < 0 || y > 16384)
-      return failure("x and y must be integers between 0 and 16384.");
-    const screen = await foreground();
-    if (!screen.ok)
-      return failure(screen.message.replace("action refused", "tap refused"));
-    const command = `adb -s ${serial} shell input tap ${x} ${y}`;
-    if (!await confirmAction(deps.ask, deps.approval, { command, serial, packageName, allowSession: !screen.viaSystemUi, details: screen.viaSystemUi ? [`System window: ${screen.focused}`] : [], question: "Confirm this tap?" }))
-      return failure("Action cancelled or confirmation unavailable.");
-    const recheck = await foreground();
-    if (!recheck.ok || recheck.focused !== screen.focused)
-      return failure("Focus changed after confirmation; tap refused.");
-    const result = await deps.run(["shell", "input", "tap", String(x), String(y)], serial);
-    return result.ok ? { tool: name, ok: true, serial, package: packageName, message: `Tap performed at (${x}, ${y}).` } : failure(`Tap failed: ${redact(result.stderr || result.error || "ADB error").slice(0, 500)}`);
-  }
-  if (name === "adb_input_text") {
-    let text = args.text;
-    if (typeof text !== "string" || text.length < 1 || text.length > 500)
-      return failure("Text must be between 1 and 500 characters.");
-    if (args.transliterate === true)
-      text = transliterate(text);
-    if (!/^[\x20-\x7e]+$/.test(text))
-      return failure("Text must be printable ASCII (Android input text does not support accents): pass transliterate=true to convert \xE9\u2192e, \u0153\u2192oe.");
-    const screen = await foreground();
-    if (!screen.ok)
-      return failure(screen.message.replace("action refused", "input refused"));
-    const encoded = text.replaceAll("%", "%25").replaceAll(" ", "%s");
-    const command = `adb -s ${serial} shell input text ${shellQuote2(encoded)}`;
-    if (!await confirmAction(deps.ask, deps.approval, { command, serial, packageName, allowSession: !screen.viaSystemUi, details: [`Text: ${JSON.stringify(text)}`], question: "Confirm this text input?" }))
-      return failure("Action cancelled or confirmation unavailable.");
-    const recheck = await foreground();
-    if (!recheck.ok || recheck.focused !== screen.focused)
-      return failure("Focus changed after confirmation; input refused.");
-    const result = await deps.run(["shell", "input", "text", shellQuote2(encoded)], serial);
-    return result.ok ? { tool: name, ok: true, serial, package: packageName, message: "Text entered." } : failure(`Text input failed: ${redact(result.stderr || result.error || "ADB error").slice(0, 500)}`);
-  }
-  if (name === "adb_read_app_file") {
-    const path = args.path;
-    if (typeof path !== "string" || path.length > 240 || path.startsWith("/") || path.includes("..") || !/^(?:files|cache|databases|shared_prefs)\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*$/.test(path))
-      return failure("Path must stay under files/, cache/, databases/, or shared_prefs/ without traversal.");
-    const command = `adb -s ${serial} shell run-as ${packageName} cat ${path}`;
-    if (!await confirmAction(deps.ask, undefined, { command, serial, packageName, allowSession: false, question: "Confirm reading this private file?" }))
-      return failure("Read cancelled or confirmation unavailable.");
-    const result = await deps.run(["shell", "run-as", packageName, "cat", shellQuote2(path)], serial);
-    if (!result.ok)
-      return failure(`run-as failed: ${redact(result.stderr || result.error || "ADB error").slice(0, 500)}`);
-    if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(result.stdout))
-      return failure("File appears to be binary; use adb_pull_app_file and inspect with a local tool (sqlite3, Read).");
-    const limit = Math.max(1, deps.outputMaxChars ?? 8000);
-    const clean = redact(result.stdout);
-    return { tool: name, ok: true, serial, package: packageName, message: "File read via run-as.", stdout: clean.slice(0, limit), complete: clean.length <= limit && !result.isStdoutTruncated };
-  }
-  return failure(`Unknown tool: ${name}`);
 }
 
 // src/core/logcat.ts
@@ -16566,7 +16573,18 @@ var PANEL_KEY_CODES = {
   ...KEY_CODES,
   POWER: 26,
   VOLUME_UP: 24,
-  VOLUME_DOWN: 25
+  VOLUME_DOWN: 25,
+  DEL: 67,
+  FORWARD_DEL: 112,
+  ENTER: 66,
+  TAB: 61,
+  ESCAPE: 111,
+  DPAD_UP: 19,
+  DPAD_DOWN: 20,
+  DPAD_LEFT: 21,
+  DPAD_RIGHT: 22,
+  MOVE_HOME: 122,
+  MOVE_END: 123
 };
 var VALID_LOG_LEVELS = new Set(["V", "D", "I", "W", "E", "F"]);
 var PRIORITY_RANK = { V: 0, D: 1, I: 2, W: 3, E: 4, F: 5 };
@@ -16735,6 +16753,7 @@ var appToolSchemas = [
             "tap",
             "swipe",
             "key",
+            "text",
             "screenshot",
             "clear_logcat",
             "record_start",
@@ -16752,7 +16771,8 @@ var appToolSchemas = [
         x2: { type: "number", description: "Swipe end X coordinate in device pixels." },
         y2: { type: "number", description: "Swipe end Y coordinate in device pixels." },
         durationMs: { type: "number", description: "Swipe duration in ms (1-10000)." },
-        key: { type: "string", description: "Key name (e.g. BACK, HOME, APP_SWITCH, POWER)." },
+        key: { type: "string", description: "Key name (e.g. BACK, HOME, APP_SWITCH, POWER, DEL, ENTER)." },
+        text: { type: "string", description: "Text to type into the focused field on the device (1-500 chars)." },
         screen: { type: "object", additionalProperties: true, description: "Parameters for set_screen." },
         connectivity: { type: "object", additionalProperties: true, description: "Parameters for set_connectivity." }
       },
@@ -17638,6 +17658,27 @@ function createAdbToolRegistry(deps) {
           };
         }
         return { ok: true, action, serial, key: rawKey };
+      }
+      if (action === "text") {
+        const rawText = typeof input.text === "string" ? input.text : "";
+        if (rawText.length < 1 || rawText.length > 500) {
+          throw new Error("text must be between 1 and 500 characters.");
+        }
+        const quoted = encodeAdbInputText(rawText);
+        if (!quoted) {
+          return { ok: true, action, serial, skipped: true };
+        }
+        const res = await runDiag(["shell", "input", "text", quoted], serial);
+        if (!res.ok) {
+          return {
+            ok: false,
+            tool: "app_device_action",
+            action,
+            serial,
+            message: redact(res.stderr || res.error || "Text input failed.")
+          };
+        }
+        return { ok: true, action, serial, length: rawText.length };
       }
       if (action === "screenshot") {
         return runDirectScreenshot(serial);
@@ -18944,6 +18985,17 @@ function parseInputMessage(raw) {
       key: raw.key.trim()
     };
   }
+  if (action === "text") {
+    if (typeof raw.text !== "string" || raw.text.length < 1 || raw.text.length > 500) {
+      throw new Error("text must be between 1 and 500 characters.");
+    }
+    return {
+      type: "input",
+      serial,
+      action: "text",
+      text: raw.text
+    };
+  }
   throw new Error("Unsupported input action.");
 }
 function createAdbWsServer(deps = {}) {
@@ -19399,7 +19451,18 @@ var PANEL_KEY_CODES2 = {
   ...KEY_CODES,
   POWER: 26,
   VOLUME_UP: 24,
-  VOLUME_DOWN: 25
+  VOLUME_DOWN: 25,
+  DEL: 67,
+  FORWARD_DEL: 112,
+  ENTER: 66,
+  TAB: 61,
+  ESCAPE: 111,
+  DPAD_UP: 19,
+  DPAD_DOWN: 20,
+  DPAD_LEFT: 21,
+  DPAD_RIGHT: 22,
+  MOVE_HOME: 122,
+  MOVE_END: 123
 };
 function createAdbMcpServer(options = {}) {
   const config = options.config ?? loadConfig();
@@ -19410,7 +19473,8 @@ function createAdbMcpServer(options = {}) {
   const jsonStore = options.jsonStore ?? createJsonStore(config.dataDir);
   const memoryState = options.memoryState ?? createMemoryState();
   const workspaceResolver = options.workspaceResolver ?? new WorkspaceResolver({ cliWorkspace: config.workspace });
-  const handleWsInput = async (msg) => {
+  const inputQueues = new Map;
+  const executeWsInput = async (msg) => {
     if (options.wsDeps?.onInput) {
       await options.wsDeps.onInput(msg);
       return;
@@ -19435,12 +19499,33 @@ function createAdbMcpServer(options = {}) {
       ], msg.serial, { adbPath: config.adbPath, processRun });
       return;
     }
+    if (msg.action === "text") {
+      const quoted = encodeAdbInputText(msg.text);
+      if (!quoted)
+        return;
+      await runAdbDiagnostic(["shell", "input", "text", quoted], msg.serial, {
+        adbPath: config.adbPath,
+        processRun
+      });
+      return;
+    }
     const code = PANEL_KEY_CODES2[msg.key];
     const keyArg = code !== undefined ? String(code) : `KEYCODE_${msg.key}`;
     await runAdbDiagnostic(["shell", "input", "keyevent", keyArg], msg.serial, {
       adbPath: config.adbPath,
       processRun
     });
+  };
+  const handleWsInput = (msg) => {
+    const prev = inputQueues.get(msg.serial) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(() => executeWsInput(msg));
+    inputQueues.set(msg.serial, next);
+    next.finally(() => {
+      if (inputQueues.get(msg.serial) === next) {
+        inputQueues.delete(msg.serial);
+      }
+    });
+    return next;
   };
   const wsServer = createAdbWsServer({
     ...options.wsDeps,

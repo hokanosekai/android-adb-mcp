@@ -571,6 +571,7 @@ describe('ws-server', () => {
       }),
     );
     client.ws.send(JSON.stringify({ type: 'input', serial: 'ser-secret', action: 'key', key: 'BACK' }));
+    client.ws.send(JSON.stringify({ type: 'input', serial: 'ser-secret', action: 'text', text: 'Bonjour ça va ?' }));
 
     server.broadcastDeviceState('ser-secret', 'device');
     await client.waitForCount(2);
@@ -594,6 +595,7 @@ describe('ws-server', () => {
         durationMs: 300,
       },
       { type: 'input', serial: 'ser-secret', action: 'key', key: 'BACK' },
+      { type: 'input', serial: 'ser-secret', action: 'text', text: 'Bonjour ça va ?' },
     ]);
 
     await client.close();

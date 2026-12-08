@@ -31,7 +31,8 @@ export type WsInputMessage =
       y2: number;
       durationMs?: number;
     }
-  | { type: 'input'; serial: string; action: 'key'; key: string };
+  | { type: 'input'; serial: string; action: 'key'; key: string }
+  | { type: 'input'; serial: string; action: 'text'; text: string };
 
 export type AdbWsServerDeps = {
   adbPath?: string;
@@ -189,6 +190,18 @@ function parseInputMessage(raw: Record<string, unknown>): WsInputMessage {
       serial,
       action: 'key',
       key: raw.key.trim(),
+    };
+  }
+
+  if (action === 'text') {
+    if (typeof raw.text !== 'string' || raw.text.length < 1 || raw.text.length > 500) {
+      throw new Error('text must be between 1 and 500 characters.');
+    }
+    return {
+      type: 'input',
+      serial,
+      action: 'text',
+      text: raw.text,
     };
   }
 

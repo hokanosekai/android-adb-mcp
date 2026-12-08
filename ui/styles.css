@@ -492,6 +492,11 @@ body {
   object-fit: contain;
   display: block;
   cursor: crosshair;
+  outline: none;
+}
+
+.screen-canvas:focus-visible {
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--adb-accent) 70%, transparent);
 }
 
 .screen-stage.is-comment-mode .screen-canvas {
