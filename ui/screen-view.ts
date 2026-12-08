@@ -9,6 +9,7 @@ import { ScreenDecoder } from './decoder.ts';
 import {
   canvasPointToDevicePoint,
   computeContainedBox,
+  computeFrameMeanDiff,
   decodeBase64ToBytes,
   type DevicePoint,
 } from './helpers.ts';
@@ -122,6 +123,18 @@ export class ScreenView {
   private resizeObserver: ResizeObserver | null = null;
   private pendingTextBuffer = '';
   private pendingTextTimer: ReturnType<typeof setTimeout> | null = null;
+  private uiTreeFetching = false;
+  private uiTreeRefreshPending = false;
+  private uiTreeRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private screenWatchTimer: ReturnType<typeof setInterval> | null = null;
+  private screenSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  private screenSampleCanvas: HTMLCanvasElement | null = null;
+  private lastScreenSample: Uint8ClampedArray | null = null;
+  private screenDirtySinceLastTree = false;
+  private lastHoverClient: { x: number; y: number } | null = null;
+  private wheelDeltaAccum = 0;
+  private wheelAnchor: { x: number; y: number } | null = null;
+  private wheelFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     root: HTMLElement,
@@ -179,6 +192,7 @@ export class ScreenView {
     }
 
     if (serialChanged) {
+      this.stopUiTreeAutoSync();
       this.decoder.reset();
       this.hasPaintedFrame = false;
       this.deviceWidth = 0;
@@ -276,6 +290,7 @@ export class ScreenView {
       this.syncOverlayGeometry();
     }
     this.decoder.handleMeta(meta);
+    this.reconcileScreenWatcher();
   }
 
   /**
@@ -303,6 +318,7 @@ export class ScreenView {
    */
   deactivate(): void {
     this.flushPendingText();
+    this.stopUiTreeAutoSync();
     this.decoder.reset();
     this.hasPaintedFrame = false;
     this.frameTimestamps = [];
@@ -314,6 +330,7 @@ export class ScreenView {
    */
   dispose(): void {
     this.clearPendingText();
+    this.stopUiTreeAutoSync();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.decoder.dispose();
@@ -395,6 +412,7 @@ export class ScreenView {
     this.stageEl.className = 'screen-stage';
     this.stageEl.addEventListener('pointermove', (e) => this.onStagePointerMove(e));
     this.stageEl.addEventListener('pointerleave', () => this.onStagePointerLeave());
+    this.stageEl.addEventListener('wheel', (e) => this.onStageWheel(e), { passive: false });
 
     this.canvasEl = document.createElement('canvas');
     this.canvasEl.className = 'screen-canvas';
@@ -687,6 +705,7 @@ export class ScreenView {
       this.tooltipEl.hidden = true;
       return;
     }
+    this.lastHoverClient = { x: e.clientX, y: e.clientY };
     const pt = this.mapPointerToCoord(e.clientX, e.clientY, false);
     if (!pt) {
       if (this.hoveredNode !== null) {
@@ -712,6 +731,7 @@ export class ScreenView {
   }
 
   private onStagePointerLeave(): void {
+    this.lastHoverClient = null;
     if (this.hoveredNode !== null) {
       this.hoveredNode = null;
       this.updateCommentHoverSvg();
@@ -719,6 +739,38 @@ export class ScreenView {
     if (this.commentMode) {
       this.tooltipEl.hidden = true;
     }
+  }
+
+  private onStageWheel(e: WheelEvent): void {
+    if (!this.serial || !this.popoverEl.hidden) return;
+    if (!Number.isFinite(e.deltaY) || Math.abs(e.deltaY) < 2) return;
+    const pt = this.mapPointerToCoord(e.clientX, e.clientY, false);
+    if (!pt) return;
+
+    e.preventDefault();
+    this.wheelDeltaAccum += e.deltaY;
+    this.wheelAnchor = pt;
+    if (this.wheelFlushTimer) return;
+
+    this.wheelFlushTimer = setTimeout(() => {
+      this.wheelFlushTimer = null;
+      const delta = this.wheelDeltaAccum;
+      const anchor = this.wheelAnchor;
+      this.wheelDeltaAccum = 0;
+      this.wheelAnchor = null;
+      if (!anchor || !this.serial || Math.abs(delta) < 2) return;
+
+      const coord = this.getCoordSpace();
+      if (coord.width <= 0 || coord.height <= 0) return;
+      const travel = Math.round(Math.min(coord.height * 0.45, Math.max(coord.height * 0.14, Math.abs(delta) * 2.2)));
+      // Scrolling down (positive deltaY) swipes finger upward (startY -> smaller endY).
+      const dir = delta > 0 ? -1 : 1;
+      const startX = Math.max(16, Math.min(coord.width - 16, anchor.x));
+      const startY = Math.max(Math.round(coord.height * 0.25), Math.min(Math.round(coord.height * 0.75), anchor.y));
+      const endY = Math.max(16, Math.min(coord.height - 16, startY + dir * travel));
+      if (Math.abs(endY - startY) < 10) return;
+      void this.dispatchSwipe(startX, startY, startX, endY, 220);
+    }, 140);
   }
 
   private onPointerDown(e: PointerEvent): void {
@@ -810,6 +862,7 @@ export class ScreenView {
         this.showStatus(String(res.message ?? res.error ?? 'Tap failed.'), true);
       }
     }
+    this.scheduleUiTreeRefresh(500);
   }
 
   private async dispatchSwipe(
@@ -844,6 +897,7 @@ export class ScreenView {
         this.showStatus(String(res.message ?? res.error ?? 'Swipe failed.'), true);
       }
     }
+    this.scheduleUiTreeRefresh(550);
   }
 
   private async sendKey(key: string): Promise<void> {
@@ -868,6 +922,7 @@ export class ScreenView {
         this.showStatus(String(res.message ?? res.error ?? `Key ${key} failed.`), true);
       }
     }
+    this.scheduleUiTreeRefresh(500);
   }
 
   private async dispatchText(text: string): Promise<void> {
@@ -1000,8 +1055,10 @@ export class ScreenView {
       this.tooltipEl.hidden = true;
       this.renderOverlay();
       this.syncOverlayGeometry();
+      this.reconcileScreenWatcher();
       return;
     }
+    this.reconcileScreenWatcher();
     await this.fetchUiTree();
   }
 
@@ -1021,25 +1078,142 @@ export class ScreenView {
       this.closePopover();
       this.renderOverlay();
       this.syncOverlayGeometry();
+      this.reconcileScreenWatcher();
       return;
     }
 
     this.renderOverlay();
     this.syncOverlayGeometry();
-    if (this.overlayNodes.length === 0 && this.serial) {
+    this.reconcileScreenWatcher();
+    if (this.serial) {
       await this.fetchUiTree();
     }
   }
 
-  private async fetchUiTree(): Promise<void> {
+  private stopUiTreeAutoSync(): void {
+    if (this.uiTreeRefreshTimer) {
+      clearTimeout(this.uiTreeRefreshTimer);
+      this.uiTreeRefreshTimer = null;
+    }
+    if (this.screenWatchTimer) {
+      clearInterval(this.screenWatchTimer);
+      this.screenWatchTimer = null;
+    }
+    if (this.screenSettleTimer) {
+      clearTimeout(this.screenSettleTimer);
+      this.screenSettleTimer = null;
+    }
+    if (this.wheelFlushTimer) {
+      clearTimeout(this.wheelFlushTimer);
+      this.wheelFlushTimer = null;
+    }
+    this.wheelDeltaAccum = 0;
+    this.wheelAnchor = null;
+    this.lastScreenSample = null;
+    this.screenDirtySinceLastTree = false;
+    this.uiTreeRefreshPending = false;
+  }
+
+  private reconcileScreenWatcher(): void {
+    const active = (this.overlayEnabled || this.commentMode) && Boolean(this.serial);
+    if (!active) {
+      if (this.screenWatchTimer) {
+        clearInterval(this.screenWatchTimer);
+        this.screenWatchTimer = null;
+      }
+      if (this.screenSettleTimer) {
+        clearTimeout(this.screenSettleTimer);
+        this.screenSettleTimer = null;
+      }
+      this.lastScreenSample = null;
+      this.screenDirtySinceLastTree = false;
+      return;
+    }
+    if (this.screenWatchTimer) return;
+    this.lastScreenSample = this.captureScreenSample();
+    this.screenWatchTimer = setInterval(() => {
+      this.pollScreenMotion();
+    }, 350);
+  }
+
+  private captureScreenSample(): Uint8ClampedArray | null {
+    if (!this.hasPaintedFrame || this.canvasEl.width <= 0 || this.canvasEl.height <= 0) {
+      return null;
+    }
+    if (!this.screenSampleCanvas) {
+      this.screenSampleCanvas = document.createElement('canvas');
+      this.screenSampleCanvas.width = 16;
+      this.screenSampleCanvas.height = 28;
+    }
+    const ctx = this.screenSampleCanvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    try {
+      ctx.drawImage(this.canvasEl, 0, 0, 16, 28);
+      return ctx.getImageData(0, 0, 16, 28).data;
+    } catch {
+      return null;
+    }
+  }
+
+  private pollScreenMotion(): void {
+    if (!(this.overlayEnabled || this.commentMode) || !this.serial || !this.popoverEl.hidden || this.recordingPaused) {
+      return;
+    }
+    const current = this.captureScreenSample();
+    if (!current) return;
+    if (!this.lastScreenSample) {
+      this.lastScreenSample = current;
+      return;
+    }
+    const diff = computeFrameMeanDiff(this.lastScreenSample, current);
+    this.lastScreenSample = current;
+
+    if (diff > 6) {
+      this.screenDirtySinceLastTree = true;
+      if (this.screenSettleTimer) {
+        clearTimeout(this.screenSettleTimer);
+      }
+      this.screenSettleTimer = setTimeout(() => {
+        this.screenSettleTimer = null;
+        if (this.screenDirtySinceLastTree && (this.overlayEnabled || this.commentMode) && this.popoverEl.hidden) {
+          this.screenDirtySinceLastTree = false;
+          void this.fetchUiTree({ silent: true });
+        }
+      }, 450);
+    }
+  }
+
+  private scheduleUiTreeRefresh(delayMs: number): void {
+    if (!(this.overlayEnabled || this.commentMode) || !this.serial) return;
+    if (this.uiTreeRefreshTimer) {
+      clearTimeout(this.uiTreeRefreshTimer);
+    }
+    this.uiTreeRefreshTimer = setTimeout(() => {
+      this.uiTreeRefreshTimer = null;
+      if ((this.overlayEnabled || this.commentMode) && this.popoverEl.hidden) {
+        void this.fetchUiTree({ silent: true });
+      }
+    }, delayMs);
+  }
+
+  private async fetchUiTree(options: { silent?: boolean } = {}): Promise<void> {
     if (!this.serial) return;
+    if (this.uiTreeFetching) {
+      this.uiTreeRefreshPending = true;
+      return;
+    }
+    this.uiTreeFetching = true;
+    const prevBtnLabel = this.refreshTreeBtnEl.textContent;
+    this.refreshTreeBtnEl.textContent = 'Syncing…';
     try {
       const res = await this.callbacks.callServerTool('app_get_ui_tree', {
         serial: this.serial,
         ...(this.packageName ? { package: this.packageName } : {}),
       });
       if (res.ok === false) {
-        this.showStatus(String(res.message ?? res.error ?? 'Failed to fetch UI tree.'), true);
+        if (!options.silent) {
+          this.showStatus(String(res.message ?? res.error ?? 'Failed to fetch UI tree.'), true);
+        }
         return;
       }
       this.overlayNodes = Array.isArray(res.nodes) ? (res.nodes as UiOverlayNode[]) : [];
@@ -1054,11 +1228,41 @@ export class ScreenView {
           this.treeHeight = maxBottom;
         }
       }
+      this.lastScreenSample = this.captureScreenSample();
+      this.screenDirtySinceLastTree = false;
       this.renderOverlay();
       this.syncOverlayGeometry();
-      this.showStatus(`Loaded ${this.overlayNodes.length} UI nodes.`, false);
+
+      // Re-evaluate hover highlight at the current cursor position after scroll/resync.
+      if (this.commentMode && this.lastHoverClient && this.popoverEl.hidden) {
+        const pt = this.mapPointerToCoord(this.lastHoverClient.x, this.lastHoverClient.y, false);
+        const best = pt ? findBestNodeAtPoint(this.overlayNodes, pt.x, pt.y) : null;
+        this.hoveredNode = best;
+        this.updateCommentHoverSvg();
+        if (best) {
+          this.tooltipEl.textContent = formatOverlayNodeTooltip(best);
+          this.tooltipEl.hidden = false;
+        } else {
+          this.tooltipEl.hidden = true;
+        }
+      }
+
+      if (!options.silent) {
+        this.showStatus(`Loaded ${this.overlayNodes.length} UI nodes.`, false);
+      }
     } catch (err) {
-      this.showStatus(err instanceof Error ? err.message : String(err), true);
+      if (!options.silent) {
+        this.showStatus(err instanceof Error ? err.message : String(err), true);
+      }
+    } finally {
+      this.uiTreeFetching = false;
+      this.refreshTreeBtnEl.textContent = prevBtnLabel || 'Reload Tree';
+      if (this.uiTreeRefreshPending) {
+        this.uiTreeRefreshPending = false;
+        if ((this.overlayEnabled || this.commentMode) && this.serial && this.popoverEl.hidden) {
+          void this.fetchUiTree({ silent: true });
+        }
+      }
     }
   }
 

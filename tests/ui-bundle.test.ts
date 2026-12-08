@@ -16,6 +16,7 @@ import {
 import {
   appendLogLines,
   canvasPointToDevicePoint,
+  computeFrameMeanDiff,
   concatAnnexBConfigAndFrame,
   filterLogLines,
   parseBinaryScreenFrame,
@@ -146,6 +147,15 @@ describe('ui/helpers', () => {
       mode: 'png',
       payload: pngBytes,
     });
+  });
+
+  test('computeFrameMeanDiff measures RGB change accurately for scroll detection', () => {
+    const a = new Uint8ClampedArray([10, 20, 30, 255, 100, 100, 100, 255]);
+    const same = new Uint8ClampedArray([10, 20, 30, 255, 100, 100, 100, 255]);
+    const changed = new Uint8ClampedArray([40, 50, 60, 255, 130, 130, 130, 255]);
+    expect(computeFrameMeanDiff(a, same)).toBe(0);
+    expect(computeFrameMeanDiff(a, changed)).toBe(30);
+    expect(computeFrameMeanDiff(new Uint8ClampedArray(0), a)).toBe(0);
   });
 });
 

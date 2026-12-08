@@ -274,3 +274,19 @@ export function decodeBase64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
   }
   return bytes;
 }
+
+/**
+ * Computes mean absolute RGB channel difference (0..255) between two equal-sized RGBA buffers.
+ * Used on tiny 16x28 screen thumbnails to detect physical scrolling or navigation with near-zero cost.
+ */
+export function computeFrameMeanDiff(a: Uint8ClampedArray | Uint8Array, b: Uint8ClampedArray | Uint8Array): number {
+  const len = Math.min(a.length, b.length);
+  if (len < 4) return 0;
+  let total = 0;
+  let channels = 0;
+  for (let i = 0; i + 2 < len; i += 4) {
+    total += Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
+    channels += 3;
+  }
+  return channels > 0 ? total / channels : 0;
+}
