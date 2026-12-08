@@ -141,6 +141,54 @@ describe('PreToolUse hook evaluation', () => {
       },
     });
     expect(otherServerRes).toEqual({});
+
+    const mcpToolClearRes = await evaluatePreToolUse({
+      toolCall: {
+        name: 'mcp_tool',
+        args: {
+          ServerName: 'android-adb_android-adb',
+          ToolName: 'adb_clear_logcat',
+          Arguments: { serial: 'ser1' },
+        },
+      },
+    });
+    expect(mcpToolClearRes.decision).toBe('force_ask');
+
+    const mcpToolSysUiRes = await evaluatePreToolUse({
+      toolCall: {
+        name: 'mcp_tool',
+        args: {
+          ServerName: 'android-adb',
+          ToolName: 'adb_tap',
+          Arguments: { serial: 'ser1', x: 10, y: 20, allowSystemUi: true },
+        },
+      },
+    });
+    expect(mcpToolSysUiRes.decision).toBe('force_ask');
+
+    const mcpToolLaunchRes = await evaluatePreToolUse({
+      toolCall: {
+        name: 'mcp_tool',
+        args: {
+          ServerName: 'android-adb',
+          ToolName: 'adb_launch_app',
+          Arguments: { serial: 'ser1', package: 'com.example.app' },
+        },
+      },
+    });
+    expect(mcpToolLaunchRes.decision).toBe('ask');
+
+    const mcpToolReadOnlyRes = await evaluatePreToolUse({
+      toolCall: {
+        name: 'mcp_tool',
+        args: {
+          ServerName: 'android-adb',
+          ToolName: 'adb_list_devices',
+          Arguments: {},
+        },
+      },
+    });
+    expect(mcpToolReadOnlyRes).toEqual({});
   });
 
   test('allows read-only adb_* tools and app-only tools without confirmation', async () => {

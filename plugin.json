@@ -1,0 +1,27 @@
+{
+  "name": "android-adb",
+  "displayName": "Android ADB",
+  "version": "0.1.0",
+  "description": "Hardened Android ADB MCP server, live scrcpy/WebCodecs side panel & logcat viewer, and bash/mutation safety hooks.",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/hokanosekai/android-adb-mcp",
+  "license": "MIT",
+  "author": {
+    "name": "hokanosekai"
+  },
+  "keywords": [
+    "android",
+    "adb",
+    "scrcpy",
+    "logcat",
+    "mcp",
+    "mcp-app",
+    "mobile"
+  ],
+  "suggestedPrompts": [
+    "Open the live Android ADB side panel to view the device screen and logs",
+    "List connected Android devices and inspect the current foreground UI hierarchy",
+    "Stream and filter logcat errors for my Android app",
+    "Deploy the debug APK to the connected device and launch the app"
+  ]
+}

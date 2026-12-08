@@ -1,0 +1,16 @@
+{
+  "android-adb": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|call_mcp_tool|mcp_tool|.*adb_(tap|tap_element|swipe|key|input_text|install_apk|deploy|launch_app|stop_app|clear_logcat|read_app_file|pull_app_file|set_screen|set_connectivity|demo_mode|screenrecord|scrcpy_record).*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun ./dist/pre-tool-use.js",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

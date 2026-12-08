@@ -824,7 +824,7 @@ async function evaluatePreToolUse(payload, deps = {}) {
     }
     return {};
   }
-  if (normalizedTool === "call_mcp_tool") {
+  if (normalizedTool === "call_mcp_tool" || normalizedTool === "mcp_tool") {
     const serverName = firstNonEmptyString(args.ServerName, args.serverName, args.server_name).trim();
     const mcpToolName = firstNonEmptyString(args.ToolName, args.toolName, args.tool_name).trim();
     if (!mcpToolName) {

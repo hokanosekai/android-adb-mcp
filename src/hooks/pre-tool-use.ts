@@ -179,7 +179,7 @@ export async function evaluatePreToolUse(
     return {};
   }
 
-  if (normalizedTool === 'call_mcp_tool') {
+  if (normalizedTool === 'call_mcp_tool' || normalizedTool === 'mcp_tool') {
     const serverName = firstNonEmptyString(
       args.ServerName,
       args.serverName,

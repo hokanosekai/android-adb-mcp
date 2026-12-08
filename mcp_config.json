@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "android-adb": {
+      "command": "bun",
+      "args": [
+        "${PLUGIN_ROOT}/dist/server.js",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "env": {
+        "ADB_SKIP_INTERNAL_CONFIRM": "1"
+      }
+    }
+  }
+}
