@@ -56,7 +56,7 @@ export class ScreenView {
   private treeToggleBtnEl!: HTMLButtonElement;
   private refreshTreeBtnEl!: HTMLButtonElement;
   private recordBtnEl!: HTMLButtonElement;
-  private attachBtnEl: HTMLButtonElement | null = null;
+  private attachBtnEl!: HTMLButtonElement;
   private statusEl!: HTMLElement;
 
   private decoder: ScreenDecoder;
@@ -127,9 +127,8 @@ export class ScreenView {
    */
   setCapabilities(canUpdateModelContext: boolean): void {
     this.canAttachToChat = canUpdateModelContext;
-    if (this.attachBtnEl) {
-      this.attachBtnEl.hidden = !canUpdateModelContext;
-    }
+    this.attachBtnEl.hidden = !canUpdateModelContext;
+    this.updateButtonStates();
   }
 
   /**
@@ -178,6 +177,9 @@ export class ScreenView {
    */
   handleScreenMeta(meta: ScreenMetaMessage): void {
     if (this.serial && meta.serial !== this.serial) return;
+    if (this.recordingPaused) {
+      this.setRecordingPaused(false);
+    }
     this.setTransportMode(meta.mode);
     if (meta.width > 0 && meta.height > 0) {
       this.deviceWidth = meta.width;
@@ -265,16 +267,15 @@ export class ScreenView {
 
     toolGroup.append(this.treeToggleBtnEl, this.refreshTreeBtnEl, snapBtn, this.recordBtnEl);
 
-    if (this.canUpdateModelContext) {
-      this.attachBtnEl = document.createElement('button');
-      this.attachBtnEl.type = 'button';
-      this.attachBtnEl.className = 'btn btn-primary btn-xs';
-      this.attachBtnEl.textContent = 'Attach Screen / UI Tree to Chat';
-      this.attachBtnEl.addEventListener('click', () => {
-        void this.attachScreenAndTreeToChat();
-      });
-      toolGroup.appendChild(this.attachBtnEl);
-    }
+    this.attachBtnEl = document.createElement('button');
+    this.attachBtnEl.type = 'button';
+    this.attachBtnEl.className = 'btn btn-primary btn-xs';
+    this.attachBtnEl.textContent = 'Attach Screen / UI Tree to Chat';
+    this.attachBtnEl.hidden = !this.canUpdateModelContext;
+    this.attachBtnEl.addEventListener('click', () => {
+      void this.attachScreenAndTreeToChat();
+    });
+    toolGroup.appendChild(this.attachBtnEl);
 
     topBar.append(statusGroup, toolGroup);
 

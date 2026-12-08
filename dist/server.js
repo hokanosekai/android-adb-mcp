@@ -13935,7 +13935,7 @@ function buildWsBootstrapScript(config) {
 function injectWsBootstrapHtml(template, config) {
   const scriptTag = buildWsBootstrapScript(config);
   if (template.includes(WS_BOOTSTRAP_PLACEHOLDER)) {
-    return template.replace(WS_BOOTSTRAP_PLACEHOLDER, scriptTag);
+    return template.replace(WS_BOOTSTRAP_PLACEHOLDER, () => scriptTag);
   }
   const headCloseIdx = template.search(/<\/head>/i);
   if (headCloseIdx !== -1) {

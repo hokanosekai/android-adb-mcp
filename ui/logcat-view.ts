@@ -40,7 +40,7 @@ export class LogcatView {
   private pauseBtnEl!: HTMLButtonElement;
   private autoScrollBtnEl!: HTMLButtonElement;
   private clearBtnEl!: HTMLButtonElement;
-  private sendBtnEl: HTMLButtonElement | null = null;
+  private sendBtnEl!: HTMLButtonElement;
   private countBadgeEl!: HTMLElement;
   private logViewportEl!: HTMLElement;
   private statusEl!: HTMLElement;
@@ -75,9 +75,8 @@ export class LogcatView {
    */
   setCapabilities(canSendMessage: boolean): void {
     this.canSendMessage = canSendMessage;
-    if (this.sendBtnEl) {
-      this.sendBtnEl.hidden = !canSendMessage;
-    }
+    this.sendBtnEl.hidden = !canSendMessage;
+    this.updateButtonStates();
   }
 
   /**
@@ -171,16 +170,15 @@ export class LogcatView {
 
     btnRow.append(this.pauseBtnEl, this.autoScrollBtnEl, this.clearBtnEl, this.countBadgeEl);
 
-    if (this.canSendMessage) {
-      this.sendBtnEl = document.createElement('button');
-      this.sendBtnEl.type = 'button';
-      this.sendBtnEl.className = 'btn btn-primary btn-xs';
-      this.sendBtnEl.textContent = 'Send Logs to Agent';
-      this.sendBtnEl.addEventListener('click', () => {
-        void this.sendLogsToAgent();
-      });
-      btnRow.appendChild(this.sendBtnEl);
-    }
+    this.sendBtnEl = document.createElement('button');
+    this.sendBtnEl.type = 'button';
+    this.sendBtnEl.className = 'btn btn-primary btn-xs';
+    this.sendBtnEl.textContent = 'Send Logs to Agent';
+    this.sendBtnEl.hidden = !this.canSendMessage;
+    this.sendBtnEl.addEventListener('click', () => {
+      void this.sendLogsToAgent();
+    });
+    btnRow.appendChild(this.sendBtnEl);
 
     controls.append(this.levelSelectEl, this.filterInputEl, btnRow);
 

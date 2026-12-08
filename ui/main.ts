@@ -491,11 +491,14 @@ function bootstrap(): void {
   const handleWsMessage = (event: MessageEvent) => {
     if (disposed) return;
     if (typeof event.data !== 'string') {
+      if (activeTab !== 'screen') return;
       if (event.data instanceof ArrayBuffer) {
         screenView.handleBinaryFrame(event.data);
       } else if (event.data instanceof Blob) {
         void event.data.arrayBuffer().then((buf) => {
-          if (!disposed) screenView.handleBinaryFrame(buf);
+          if (!disposed && activeTab === 'screen') {
+            screenView.handleBinaryFrame(buf);
+          }
         });
       }
       return;
@@ -509,7 +512,12 @@ function bootstrap(): void {
     }
 
     if (msg.type === 'screen_meta') {
-      screenView.handleScreenMeta(msg);
+      if (panelState.recordingActive && (!panelState.serial || msg.serial === panelState.serial)) {
+        panelState = { ...panelState, recordingActive: false };
+      }
+      if (activeTab === 'screen') {
+        screenView.handleScreenMeta(msg);
+      }
       return;
     }
     if (msg.type === 'screen_paused') {
@@ -534,6 +542,29 @@ function bootstrap(): void {
     }
   };
 
+  const scheduleWsReconnectOrFallback = (countFailure: boolean) => {
+    if (disposed) return;
+    if (countFailure) {
+      wsAttemptFailures += 1;
+    }
+
+    if (wsAttemptFailures >= 2) {
+      pollingMode = true;
+      setWsStatusBadge('Polling', 'warn');
+      setFooter('WebSocket unavailable — fell back to MCP polling.');
+      reconcileStreams();
+      return;
+    }
+
+    setWsStatusBadge('Reconnecting', 'warn');
+    const delay = reconnectDelayMs;
+    reconnectDelayMs = Math.min(8000, reconnectDelayMs * 2);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectWebSocket();
+    }, delay);
+  };
+
   const connectWebSocket = () => {
     if (disposed) return;
     const cfg = window.__ADB_WS_CONFIG__;
@@ -556,13 +587,7 @@ function bootstrap(): void {
     try {
       socket = new WebSocket(cfg.wsUrl);
     } catch {
-      wsAttemptFailures += 1;
-      if (wsAttemptFailures >= 2) {
-        pollingMode = true;
-        setWsStatusBadge('Polling', 'warn');
-        setFooter('WebSocket blocked — using MCP polling fallback.');
-        reconcileStreams();
-      }
+      scheduleWsReconnectOrFallback(true);
       return;
     }
 
@@ -589,27 +614,7 @@ function bootstrap(): void {
       }
       subscribedScreenKey = null;
       subscribedLogcatKey = null;
-      if (disposed) return;
-
-      if (!opened) {
-        wsAttemptFailures += 1;
-      }
-
-      if (wsAttemptFailures >= 2) {
-        pollingMode = true;
-        setWsStatusBadge('Polling', 'warn');
-        setFooter('WebSocket unavailable — fell back to MCP polling.');
-        reconcileStreams();
-        return;
-      }
-
-      setWsStatusBadge('Reconnecting', 'warn');
-      const delay = reconnectDelayMs;
-      reconnectDelayMs = Math.min(8000, reconnectDelayMs * 2);
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        connectWebSocket();
-      }, delay);
+      scheduleWsReconnectOrFallback(!opened);
     });
   };
 
