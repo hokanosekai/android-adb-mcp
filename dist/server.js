@@ -19533,14 +19533,16 @@ function createAdbMcpServer(options = {}) {
       return;
     }
     if (msg.action === "tap") {
-      await runAdbDiagnostic(["shell", "input", "tap", String(msg.x), String(msg.y)], msg.serial, {
+      const res = await runAdbDiagnostic(["shell", "input", "tap", String(msg.x), String(msg.y)], msg.serial, {
         adbPath: config.adbPath,
         processRun
       });
+      if (!res.ok)
+        throw new Error(res.stderr || res.error || "Tap failed.");
       return;
     }
     if (msg.action === "swipe") {
-      await runAdbDiagnostic([
+      const res = await runAdbDiagnostic([
         "shell",
         "input",
         "swipe",
@@ -19550,24 +19552,30 @@ function createAdbMcpServer(options = {}) {
         String(msg.y2),
         String(msg.durationMs ?? 300)
       ], msg.serial, { adbPath: config.adbPath, processRun });
+      if (!res.ok)
+        throw new Error(res.stderr || res.error || "Swipe failed.");
       return;
     }
     if (msg.action === "text") {
       const quoted = encodeAdbInputText(msg.text);
       if (!quoted)
         return;
-      await runAdbDiagnostic(["shell", "input", "text", quoted], msg.serial, {
+      const res = await runAdbDiagnostic(["shell", "input", "text", quoted], msg.serial, {
         adbPath: config.adbPath,
         processRun
       });
+      if (!res.ok)
+        throw new Error(res.stderr || res.error || "Text input failed.");
       return;
     }
     const code = PANEL_KEY_CODES2[msg.key];
     const keyArg = code !== undefined ? String(code) : `KEYCODE_${msg.key}`;
-    await runAdbDiagnostic(["shell", "input", "keyevent", keyArg], msg.serial, {
+    const res = await runAdbDiagnostic(["shell", "input", "keyevent", keyArg], msg.serial, {
       adbPath: config.adbPath,
       processRun
     });
+    if (!res.ok)
+      throw new Error(res.stderr || res.error || `Key ${msg.key} failed.`);
   };
   const handleWsInput = (msg) => {
     const prev = inputQueues.get(msg.serial) ?? Promise.resolve();

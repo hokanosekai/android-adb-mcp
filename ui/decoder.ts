@@ -34,6 +34,8 @@ export class ScreenDecoder {
   private cachedConfigPayload: Uint8Array | null = null;
   private pendingKeyframe: { ptsUs: bigint; payload: Uint8Array } | null = null;
   private fallbackNotified = false;
+  private hasRenderedH264Frame = false;
+  private firstFrameWatchdog: ReturnType<typeof setTimeout> | null = null;
   private pngRenderSeq = 0;
   private disposed = false;
 
@@ -128,10 +130,30 @@ export class ScreenDecoder {
     this.callbacks.onFallbackRequired?.(reason);
   }
 
+  private clearFirstFrameWatchdog(): void {
+    if (this.firstFrameWatchdog) {
+      clearTimeout(this.firstFrameWatchdog);
+      this.firstFrameWatchdog = null;
+    }
+  }
+
+  private armFirstFrameWatchdog(timeoutMs: number, reason: string): void {
+    if (this.hasRenderedH264Frame || this.fallbackNotified || this.disposed) return;
+    this.clearFirstFrameWatchdog();
+    this.firstFrameWatchdog = setTimeout(() => {
+      this.firstFrameWatchdog = null;
+      if (!this.hasRenderedH264Frame && !this.disposed) {
+        this.notifyFallback(reason);
+      }
+    }, timeoutMs);
+  }
+
   private closeVideoDecoder(): void {
+    this.clearFirstFrameWatchdog();
     this.decoderReady = false;
     this.decoderCodec = '';
     this.hasDecodedKeyframe = false;
+    this.hasRenderedH264Frame = false;
     this.pendingKeyframe = null;
     const active = this.decoder;
     this.decoder = null;
@@ -156,9 +178,20 @@ export class ScreenDecoder {
     }
 
     try {
-      const support = await VideoDecoder.isConfigSupported({ codec });
-      if (this.disposed || initId !== this.decoderInitId) return;
-      if (!support.supported) {
+      let chosenConfig: VideoDecoderConfig | null = null;
+      const candidateConfigs: VideoDecoderConfig[] = [
+        { codec, optimizeForLatency: true, hardwareAcceleration: 'no-preference' },
+        { codec, optimizeForLatency: true, hardwareAcceleration: 'prefer-software' },
+      ];
+      for (const candidate of candidateConfigs) {
+        const support = await VideoDecoder.isConfigSupported(candidate);
+        if (this.disposed || initId !== this.decoderInitId) return;
+        if (support.supported) {
+          chosenConfig = candidate;
+          break;
+        }
+      }
+      if (!chosenConfig) {
         this.notifyFallback(`H.264 codec ${codec} is not supported by WebCodecs.`);
         return;
       }
@@ -167,6 +200,8 @@ export class ScreenDecoder {
         output: (frame) => {
           try {
             if (this.disposed) return;
+            this.hasRenderedH264Frame = true;
+            this.clearFirstFrameWatchdog();
             const width = frame.displayWidth || frame.codedWidth || this.canvas.width;
             const height = frame.displayHeight || frame.codedHeight || this.canvas.height;
             if (width > 0 && height > 0 && (this.canvas.width !== width || this.canvas.height !== height)) {
@@ -188,10 +223,7 @@ export class ScreenDecoder {
       });
 
       // Annex-B mode: omit `description` so SPS/PPS NAL units are fed inline with keyframes.
-      decoder.configure({
-        codec,
-        optimizeForLatency: true,
-      });
+      decoder.configure(chosenConfig);
 
       if (this.disposed || initId !== this.decoderInitId) {
         try {
@@ -206,6 +238,8 @@ export class ScreenDecoder {
       this.decoderCodec = codec;
       this.decoderReady = true;
       this.hasDecodedKeyframe = false;
+      this.hasRenderedH264Frame = false;
+      this.armFirstFrameWatchdog(3500, 'H.264 decoder produced no video frame within 3.5s');
 
       if (this.pendingKeyframe) {
         const queued = this.pendingKeyframe;
@@ -276,6 +310,9 @@ export class ScreenDecoder {
         data: bufferCopy,
       });
       this.decoder.decode(chunk);
+      if (isKeyframe && !this.hasRenderedH264Frame) {
+        this.armFirstFrameWatchdog(2000, 'H.264 decoder did not output a frame after keyframe');
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.hasDecodedKeyframe = false;

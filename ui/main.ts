@@ -220,6 +220,11 @@ function bootstrap(): void {
           reconcileStreams();
         }
       },
+      onToggleTransportMode: () => {
+        forcePng = !forcePng;
+        setFooter(forcePng ? 'Switched to PNG stream mode.' : 'Switched to H.264 stream mode.', false);
+        reconcileStreams();
+      },
       onStatus: (msg, isError) => setFooter(msg, Boolean(isError)),
     },
   );
@@ -477,6 +482,7 @@ function bootstrap(): void {
     devicesPane.hidden = nextTab !== 'devices';
     screenPane.hidden = nextTab !== 'screen';
     logsPane.hidden = nextTab !== 'logs';
+    screenView.setActive(nextTab === 'screen');
     reconcileStreams();
   };
 
@@ -556,7 +562,11 @@ function bootstrap(): void {
       return;
     }
     if (msg.type === 'screen_error') {
-      setFooter(msg.message, true);
+      if (msg.message.includes('Unsupported input action')) {
+        setFooter('Restart Antigravity / reload android-adb MCP server to activate keyboard input.', true);
+      } else {
+        setFooter(msg.message, true);
+      }
       return;
     }
     if (msg.type === 'logcat_batch') {

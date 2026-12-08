@@ -33,6 +33,7 @@ export type ScreenViewCallbacks = {
   onSendCommentsToAgent?: (text: string) => Promise<void>;
   onRecordingStateChanged?: (active: boolean) => void;
   onRequirePngFallback: (reason: string) => void;
+  onToggleTransportMode?: () => void;
   onStatus: (message: string, isError?: boolean) => void;
 };
 
@@ -73,6 +74,7 @@ export class ScreenView {
   private treeHeight = 0;
   private renderedBoxWidth = 0;
   private hasPaintedFrame = false;
+  private isActive = false;
   private transportMode: TransportMode = 'disconnected';
   private recordingPaused = false;
   private overlayEnabled = false;
@@ -102,7 +104,7 @@ export class ScreenView {
   private popoverPinBtnEl!: HTMLButtonElement;
   private popoverSendBtnEl!: HTMLButtonElement;
   private recordingBannerEl!: HTMLElement;
-  private transportBadgeEl!: HTMLElement;
+  private transportBadgeEl!: HTMLButtonElement;
   private fpsBadgeEl!: HTMLElement;
   private keyboardBadgeEl!: HTMLElement;
   private treeToggleBtnEl!: HTMLButtonElement;
@@ -135,6 +137,8 @@ export class ScreenView {
   private wheelDeltaAccum = 0;
   private wheelAnchor: { x: number; y: number } | null = null;
   private wheelFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly boundWindowKeyDown: (e: KeyboardEvent) => void;
+  private readonly boundWindowPaste: (e: ClipboardEvent) => void;
 
   constructor(
     root: HTMLElement,
@@ -145,8 +149,12 @@ export class ScreenView {
     this.canAttachToChat = options.canUpdateModelContext;
     this.canSendMessage = Boolean(options.canSendMessage);
     this.callbacks = callbacks;
+    this.boundWindowKeyDown = (e) => this.onWindowKeyDown(e);
+    this.boundWindowPaste = (e) => this.onWindowPaste(e);
 
     this.buildDom();
+    window.addEventListener('keydown', this.boundWindowKeyDown);
+    window.addEventListener('paste', this.boundWindowPaste);
     this.decoder = new ScreenDecoder(this.canvasEl, {
       onFrameRendered: ({ width, height, mode }) => {
         this.hasPaintedFrame = true;
@@ -314,21 +322,33 @@ export class ScreenView {
   }
 
   /**
+   * Marks whether the Screen tab is currently visible (gates global keyboard capture).
+   */
+  setActive(active: boolean): void {
+    this.isActive = active;
+    this.updateKeyboardBadge();
+  }
+
+  /**
    * Resets decoder resources when leaving the Screen tab.
    */
   deactivate(): void {
+    this.isActive = false;
     this.flushPendingText();
     this.stopUiTreeAutoSync();
     this.decoder.reset();
     this.hasPaintedFrame = false;
     this.frameTimestamps = [];
     this.updateFpsBadge();
+    this.updateKeyboardBadge();
   }
 
   /**
    * Disposes observers and decoder instances on teardown.
    */
   dispose(): void {
+    window.removeEventListener('keydown', this.boundWindowKeyDown);
+    window.removeEventListener('paste', this.boundWindowPaste);
     this.clearPendingText();
     this.stopUiTreeAutoSync();
     this.resizeObserver?.disconnect();
@@ -347,9 +367,15 @@ export class ScreenView {
 
     const statusGroup = document.createElement('div');
     statusGroup.className = 'toolbar-group';
-    this.transportBadgeEl = document.createElement('span');
+    this.transportBadgeEl = document.createElement('button');
+    this.transportBadgeEl.type = 'button';
     this.transportBadgeEl.className = 'badge badge-muted';
     this.transportBadgeEl.textContent = 'Offline';
+    this.transportBadgeEl.title = 'Click to toggle between H.264 and PNG stream mode';
+    this.transportBadgeEl.style.cursor = 'pointer';
+    this.transportBadgeEl.addEventListener('click', () => {
+      this.callbacks.onToggleTransportMode?.();
+    });
     this.fpsBadgeEl = document.createElement('span');
     this.fpsBadgeEl.className = 'badge badge-muted mono';
     this.fpsBadgeEl.textContent = '-- fps';
@@ -423,8 +449,6 @@ export class ScreenView {
     this.canvasEl.addEventListener('pointercancel', () => {
       this.drag = null;
     });
-    this.canvasEl.addEventListener('keydown', (e) => this.onCanvasKeyDown(e));
-    this.canvasEl.addEventListener('paste', (e) => this.onCanvasPaste(e));
     this.canvasEl.addEventListener('focus', () => {
       this.updateKeyboardBadge();
     });
@@ -957,12 +981,31 @@ export class ScreenView {
 
   private updateKeyboardBadge(): void {
     if (!this.keyboardBadgeEl) return;
-    const focused =
-      document.activeElement === this.canvasEl &&
+    const active =
+      this.isActive &&
       Boolean(this.serial) &&
       !this.commentMode &&
-      this.popoverEl.hidden;
-    this.keyboardBadgeEl.hidden = !focused;
+      this.popoverEl.hidden &&
+      !this.isEditableFocused();
+    this.keyboardBadgeEl.hidden = !active;
+  }
+
+  private isEditableFocused(): boolean {
+    const el = document.activeElement;
+    if (!el) return false;
+    const tag = el.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    return (el as HTMLElement).isContentEditable === true;
+  }
+
+  private onWindowKeyDown(e: KeyboardEvent): void {
+    if (!this.isActive || this.isEditableFocused()) return;
+    this.onCanvasKeyDown(e);
+  }
+
+  private onWindowPaste(e: ClipboardEvent): void {
+    if (!this.isActive || this.isEditableFocused()) return;
+    this.onCanvasPaste(e);
   }
 
   private clearPendingText(): void {
