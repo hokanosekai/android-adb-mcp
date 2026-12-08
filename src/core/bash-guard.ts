@@ -383,8 +383,10 @@ function classifyParsedBashCommand(command: string, parsed: Tokenized): GuardDec
     return fail('adb', 'gradlew connectedCheck / connectedAndroidTest is forbidden: AGP uninstalls the app and wipes its private data. Run instrumented tests with am instrument, or use adb_deploy to install.');
   }
   if (executableIndexes.length === 0) {
-    if ((parsed.hasSeparator || parsed.ambiguous) && /\b(?:adb|fastboot)\b/.test(command)) {
-      return fail(/\bfastboot\b/.test(command) ? 'fastboot' : 'adb', 'Compound or ambiguous Bash command containing adb/fastboot.');
+    const standaloneFastboot = /(?:^|[\s;|&(`'"/])fastboot(?=$|[\s;|&)`'"])/;
+    const standaloneAdbOrFastboot = /(?:^|[\s;|&(`'"/])(?:adb|fastboot)(?=$|[\s;|&)`'"])/;
+    if ((parsed.hasSeparator || parsed.ambiguous) && standaloneAdbOrFastboot.test(command)) {
+      return fail(standaloneFastboot.test(command) ? 'fastboot' : 'adb', 'Compound or ambiguous Bash command containing adb/fastboot.');
     }
     return { kind: 'unrelated' };
   }

@@ -207,4 +207,11 @@ describe('Bash ADB guard classifier', () => {
     expect(classifyBashCommand('nice -n 10 adb -s ser1 devices')).toMatchObject({ kind: 'allow', binary: 'adb' });
     expect(classifyBashCommand('time -p adb -s ser1 devices')).toMatchObject({ kind: 'allow', binary: 'adb' });
   });
+
+  test('does not false-positive on hyphenated paths like android-adb-mcp with redirections while still denying subshell/eval adb', () => {
+    expect(classifyBashCommand('cd /repo/android-adb-mcp && bun test 2>&1')).toEqual({ kind: 'unrelated' });
+    expect(classifyBashCommand('ls ~/.gemini/config/plugins/android-adb/ 2>/dev/null')).toEqual({ kind: 'unrelated' });
+    expect(classifyBashCommand('echo $(adb devices)')).toMatchObject({ kind: 'deny', binary: 'adb' });
+    expect(classifyBashCommand('echo `fastboot reboot`')).toMatchObject({ kind: 'deny', binary: 'fastboot' });
+  });
 });
