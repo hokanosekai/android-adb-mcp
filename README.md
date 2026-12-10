@@ -1,5 +1,7 @@
 # Android ADB MCP (`android-adb-mcp`)
 
+[![Mentioned in Awesome Antigravity Plugins](https://img.shields.io/badge/Awesome-Antigravity%20Plugins-6366f1?logo=google&logoColor=white)](https://github.com/biTQ-m/awesome-antigravity-plugins)
+
 Hardened Android ADB MCP server, embedded localhost WebSocket streamer, interactive MCP App side panel (`scrcpy` H.264 / WebCodecs + live logcat), and Antigravity `PreToolUse` safety plugin.
 
 ---
